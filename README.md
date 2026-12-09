@@ -33,6 +33,19 @@ HTLC that goes on chain through an HTLC-success transaction. About 90 seconds.
     python3 -m pqln.cli --control 39736 pay <invoice> [channel_id]
     python3 -m pqln.cli --control 39736 close <channel_id> pqc  # or forceclose
 
+## On SHRINCSnet
+
+Transactions from 2026-12-09, viewable at https://mempool.shrincsnet.com/tx/<txid>.
+
+| What | txid |
+|---|---|
+| First channel, 0.1 sBTC, funding (height 575, still open) | `fb325064f3e83110c00b2f59cd1e3d93effab359c0ae68ad37d0fef448b89998` |
+| Force close: commitment 0 (height 592) | `68a9ec6ba7b7319fbdb321fa85b254e8cfd8b7093d9e9c802d93def58cbe24eb` |
+| Force close: to_local swept through the CSV leaf, nSequence 6 (283 vB) | `b6c0e4c97cca16b90c979d38e60fbee76a06e176dc22c5441b2180eef74fe43e` |
+| Breach channel: funding | `107126bc467e60fcef7aaf9c54d7ae890152a8bf9c533eea3b37de5da729b083` |
+| Breach: revoked commitment 2 broadcast by the counterparty (height 592) | `c2ec60f4edcf7811a73789131f974397cc3dab3b6bccdbb4876fe44646202c9c` |
+| Breach: penalty through the revocation leaf, 1,996,904 of 2,000,000 sat (height 592, 528 vB) | `44496e695b0c0c5cd9a78a4df8ac4866fd2896a966fb087230ea8a963470bb95` |
+
 ## Design
 
 ### Outputs
