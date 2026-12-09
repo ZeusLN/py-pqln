@@ -39,7 +39,7 @@ Transactions from 2026-12-09, viewable at https://mempool.shrincsnet.com/tx/<txi
 
 | What | txid |
 |---|---|
-| First channel, 0.1 sBTC, funding (height 575, still open) | `fb325064f3e83110c00b2f59cd1e3d93effab359c0ae68ad37d0fef448b89998` |
+| First channel, 0.1 sBTC, funding (height 575, still open; its input is P2TR, signed with secp256k1) | `fb325064f3e83110c00b2f59cd1e3d93effab359c0ae68ad37d0fef448b89998` |
 | Force close: commitment 0 (height 592) | `68a9ec6ba7b7319fbdb321fa85b254e8cfd8b7093d9e9c802d93def58cbe24eb` |
 | Force close: to_local swept through the CSV leaf, nSequence 6 (283 vB) | `b6c0e4c97cca16b90c979d38e60fbee76a06e176dc22c5441b2180eef74fe43e` |
 | Breach channel: funding | `107126bc467e60fcef7aaf9c54d7ae890152a8bf9c533eea3b37de5da729b083` |
@@ -67,6 +67,28 @@ Commitments and HTLC transactions are signed only through PQC leaves, so a unila
 valid after the Tripwire disables the ECC leaf version. The ECC leaves give a cheaper cooperative
 close and to_remote sweep while P-521 is allowed. They make those paths as strong as P-521, which
 is the trade the proposal makes for every output.
+
+### Signature schemes
+
+| Where | Scheme |
+|---|---|
+| Funding 2-of-2 spent by commitments and HTLC transactions; to_local delay and revocation leaves; HTLC leaves; PQC sweep leaves | SHRINCS alone, key type `0x01`: 661 bytes per signature with the hash type |
+| Funding ECC leaf (cooperative close), to_remote ECC leaf | P-521 alone, 66-byte keys, 133 bytes per signature with the hash type. None of the SHRINCSnet transactions below used these leaves. |
+| Funding transaction inputs | Whatever the funding wallet holds. Here, Bitcoin Core's wallet: P2TR, a 64-byte secp256k1 Schnorr signature |
+
+The hybrid key types (`0x03` SHRINCS + P-521, `0x07` SHRINCS + P-521 + secp256k1) are not used.
+With them, forging a channel signature would take breaking every scheme in the key, not only
+SHRINCS, which is a draft without a finished security proof. With depth-8 trees their signatures
+are 793 and 857 bytes against 661. That adds 20 to 30% to the weight of each spend and lowers the
+HTLC limit (see Fees) to about 38 or 35 per direction.
+
+**The channel open is not post-quantum.** The funding transaction spends coins from Bitcoin
+Core's wallet, which can pay to a P2MR address but cannot sign for one. On SHRINCSnet that was a
+P2TR coin from the faucet, signed with secp256k1. The SHRINCS part of opening is off chain:
+before the funding transaction is broadcast, each side signs the other's commitment 0 with
+SHRINCS, so the funds can always leave through the SHRINCS leaf. From the funding output on,
+every spend is SHRINCS. Funding from a P2MR coin, with pqln signing the funding input itself,
+would remove the last secp256k1 signature; it is not done yet.
 
 ### Revocation
 
@@ -98,6 +120,11 @@ with 661-byte placeholders for every signature. There are no anchors. With varia
 signatures, zero-fee commitments with a P2A anchor and TRUC would let the fee follow the actual
 weight; that is the next step for fees.
 
+A BOLT message is at most 65535 bytes. One `commitment_signed` carries a funding signature and
+one signature per HTLC, so 661-byte signatures allow about 97 HTLCs per commitment, which means
+at most 48 accepted HTLCs per direction. pqln does not enforce this limit yet; its messages are
+JSON lines without the BOLT limit.
+
 ### Sizes on chain (2 sat/vB regtest run)
 
 | Transaction | vsize |
@@ -109,6 +136,8 @@ weight; that is the next step for fees.
 
 ## Not done
 
+- Funding comes from Bitcoin Core's wallet, so the funding transaction's inputs are not
+  post-quantum (see Signature schemes).
 - No `channel_reestablish`: a node that restarts during an update round loses the channel.
 - Updates are serialized; proposals that cross fail the round.
 - The transport is JSON over plain TCP. BOLT 8 uses secp256k1 ECDH; a post-quantum transport
