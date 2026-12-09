@@ -1,0 +1,895 @@
+"""A Lightning node whose channels are signed with SHRINCS, over P2MR.
+
+One process per node. It listens for peers (JSON lines over TCP) and for control
+requests (one JSON line per request) on localhost, and polls bitcoind.
+
+Channel updates are serialized: one side proposes updates and a
+commitment_signed, the other answers revoke_and_ack and commitment_signed, the
+first answers revoke_and_ack. Proposals that cross are not handled."""
+import argparse
+import asyncio
+import copy
+import hashlib
+import json
+import logging
+import os
+import secrets
+import traceback
+
+from . import channel as chanmod
+from .chain import BitcoinRPC, RPCError
+from .channel import DUST_LIMIT, Channel, build_sweep, other
+from .fw import SIGHASH_ALL, tx_from_hex
+from .keys import ChannelKeys, _atomic_write
+
+log = logging.getLogger("pqln")
+
+MIN_FINAL_CLTV = 10
+CLTV_DELTA = 40
+SEQUENCE_RBF = 0xfffffffd
+
+
+class ProtocolError(Exception):
+    pass
+
+
+def sha256(b):
+    return hashlib.sha256(b).digest()
+
+
+class Peer:
+    def __init__(self, node, reader, writer):
+        self.node = node
+        self.reader = reader
+        self.writer = writer
+        self.node_id = None
+
+    async def send(self, msg):
+        log.info("-> %s %s", self.node_id and self.node_id[:8], msg["type"])
+        self.writer.write((json.dumps(msg) + "\n").encode())
+        await self.writer.drain()
+
+    async def run(self):
+        self.writer.write((json.dumps({"type": "init", "node_id": self.node.node_id, "network": self.node.network}) + "\n").encode())
+        await self.writer.drain()
+        line = await self.reader.readline()
+        init = json.loads(line)
+        if init.get("type") != "init" or init.get("network") != self.node.network:
+            raise ProtocolError(f"bad init: {init}")
+        self.node_id = init["node_id"]
+        self.node.peers[self.node_id] = self
+        log.info("peer %s connected", self.node_id)
+        try:
+            while True:
+                line = await self.reader.readline()
+                if not line:
+                    break
+                msg = json.loads(line)
+                log.info("<- %s %s", self.node_id[:8], msg["type"])
+                self.node.dispatch(self, msg)
+        finally:
+            if self.node.peers.get(self.node_id) is self:
+                del self.node.peers[self.node_id]
+            log.info("peer %s disconnected", self.node_id)
+
+
+class ChannelRuntime:
+    """A channel's persisted state, keys, and the worker that runs its flows."""
+
+    def __init__(self, node, d):
+        self.node = node
+        self.d = d
+        self.keys = None
+        self.ch = None
+        self.q = asyncio.Queue()
+        self.deferred = []
+        self.tick_pending = False
+        self.path = os.path.join(node.datadir, "channels", d["channel_id"] + ".json")
+
+    @property
+    def rpc(self):
+        return self.node.rpc
+
+    async def load_keys(self):
+        if self.keys is None:
+            self.keys = await asyncio.to_thread(ChannelKeys, self.node.seed, os.path.join(self.node.datadir, "keys"), self.d["chan_index"])
+            self.ch = Channel(self.d, self.keys)
+
+    def save(self):
+        _atomic_write(self.path, json.dumps(self.d, indent=1, sort_keys=True))
+
+    async def send(self, msg):
+        msg["channel_id"] = self.d["channel_id"]
+        peer = self.node.peers.get(self.d["peer_id"])
+        if peer is None:
+            raise ProtocolError("peer not connected")
+        await peer.send(msg)
+
+    async def recv(self, *types, timeout=600):
+        while True:
+            kind, item = await asyncio.wait_for(self.q.get(), timeout)
+            if kind == "cmd":
+                self.deferred.append(item)
+                continue
+            if item["type"] == "error":
+                raise ProtocolError(f"peer error: {item.get('message')}")
+            if types and item["type"] not in types:
+                raise ProtocolError(f"expected {types}, got {item['type']}")
+            return item
+
+    def command(self, name, *args):
+        fut = asyncio.get_running_loop().create_future()
+        self.q.put_nowait(("cmd", (name, args, fut)))
+        return fut
+
+    async def worker(self):
+        if "local_keys" in self.d:
+            await self.load_keys()
+        while True:
+            if self.deferred:
+                kind, item = "cmd", self.deferred.pop(0)
+            else:
+                kind, item = await self.q.get()
+            fut = None
+            try:
+                if kind == "cmd":
+                    name, args, fut = item
+                    res = await getattr(self, "cmd_" + name)(*args)
+                    if fut and not fut.done():
+                        fut.set_result(res)
+                else:
+                    await self.on_message(item)
+            except Exception as e:
+                log.error("channel %s: %s\n%s", self.d["channel_id"][:8], e, traceback.format_exc())
+                if fut and not fut.done():
+                    fut.set_exception(e)
+                if kind == "msg" or not isinstance(e, ProtocolError):
+                    try:
+                        await self.send({"type": "error", "message": str(e)})
+                    except Exception:
+                        pass
+
+    # ---------------------------------------------------------------- messages
+    async def on_message(self, msg):
+        t = msg["type"]
+        if t == "open_channel":
+            await self.flow_accept(msg)
+        elif t == "channel_ready":
+            self.d["remote_rev_hashes"]["1"] = msg["next_revocation_hash"]
+            self.d["got_ready"] = True
+            self.maybe_normal()
+            self.save()
+        elif t in ("update_add_htlc", "update_fulfill_htlc", "update_fail_htlc"):
+            await self.respond_round(msg)
+        elif t == "shutdown":
+            await self.respond_close(msg)
+        elif t == "error":
+            log.error("peer error on %s: %s", self.d["channel_id"][:8], msg.get("message"))
+        else:
+            raise ProtocolError(f"unexpected {t}")
+
+    def maybe_normal(self):
+        if self.d.get("got_ready") and self.d.get("sent_ready") and self.d["state"] == "AWAITING_FUNDING":
+            self.d["state"] = "NORMAL"
+            log.info("channel %s is NORMAL", self.d["channel_id"][:8])
+
+    # ---------------------------------------------------------------- opening
+    def check_keys(self, keys):
+        for role in ("funding", "htlc", "delayed", "payment", "revocation"):
+            k = bytes.fromhex(keys[role])
+            if len(k) != 49 or k[0] != 0x01:
+                raise ProtocolError(f"bad SHRINCS {role} key")
+        for role in ("funding_ecc", "payment_ecc"):
+            if len(bytes.fromhex(keys[role])) != 66:
+                raise ProtocolError(f"bad P-521 {role} key")
+
+    async def cmd_open(self, funding_sat):
+        d = self.d
+        await self.load_keys()
+        d["local_keys"] = self.keys.public()
+        self.save()
+        await self.send({
+            "type": "open_channel", "funding_sat": funding_sat, "feerate": d["feerate"],
+            "dust_limit": d["dust_limit"], "to_self_delay": d["remote_delay"], "keys": d["local_keys"],
+            "first_revocation_hash": self.keys.revocation_hash(0).hex(),
+        })
+        acc = await self.recv("accept_channel")
+        self.check_keys(acc["keys"])
+        d["remote_keys"] = acc["keys"]
+        d["local_delay"] = acc["to_self_delay"]
+        d["min_depth"] = acc["minimum_depth"]
+        d["remote_rev_hashes"] = {"0": acc["first_revocation_hash"]}
+
+        spk = bytes(self.ch.funding_info().scriptPubKey)
+        address = self.rpc.decodescript(spk.hex())["address"]
+        raw = self.rpc.createrawtransaction([], [{address: f"{funding_sat / 1e8:.8f}"}])
+        unsigned = self.rpc.fundrawtransaction(raw, {"fee_rate": d["feerate"], "lockUnspents": True})["hex"]
+        tx = self.rpc.decoderawtransaction(unsigned)
+        vout, = [o["n"] for o in tx["vout"] if o["scriptPubKey"]["hex"] == spk.hex()]
+        d.update(funding_txid=tx["txid"], funding_vout=vout, funding_unsigned=unsigned)
+        d["snap"] = {"bal": {"opener": funding_sat * 1000, "accepter": 0}, "htlcs": [], "next_htlc_id": 0}
+
+        rtx, sig, _ = self.ch.sign_remote_commitment(0, d["snap"], bytes.fromhex(d["remote_rev_hashes"]["0"]))
+        self.record_remote_commit(rtx, 0, d["snap"])
+        d["remote_commit_txid"] = rtx.txid_hex
+        d["remote_n"] = 0
+        self.save()
+        await self.send({"type": "funding_created", "funding_txid": d["funding_txid"], "funding_vout": vout, "sig": sig.hex()})
+
+        fs = await self.recv("funding_signed")
+        ltx = self.ch.verify_local_commitment(0, d["snap"], bytes.fromhex(fs["sig"]), {})
+        self.set_local_commit(0, d["snap"], fs["sig"], {}, ltx)
+        d["state"] = "AWAITING_FUNDING"
+        self.save()
+
+        signed = self.rpc.signrawtransactionwithwallet(unsigned)
+        assert signed["complete"], signed
+        assert self.rpc.decoderawtransaction(signed["hex"])["txid"] == d["funding_txid"]
+        self.rpc.sendrawtransaction(signed["hex"])
+        log.info("funding %s:%d broadcast", d["funding_txid"], vout)
+        return {"channel_id": d["channel_id"], "funding_txid": d["funding_txid"], "funding_vout": vout,
+                "funding_address": address}
+
+    async def flow_accept(self, msg):
+        d = self.d
+        self.check_keys(msg["keys"])
+        if msg["funding_sat"] < 20_000:
+            raise ProtocolError("funding too small")
+        await self.load_keys()
+        d.update(funding_sat=msg["funding_sat"], feerate=msg["feerate"], dust_limit=msg["dust_limit"],
+                 local_delay=msg["to_self_delay"], remote_delay=self.node.delay, min_depth=self.node.min_depth,
+                 remote_keys=msg["keys"], local_keys=self.keys.public(),
+                 remote_rev_hashes={"0": msg["first_revocation_hash"]})
+        self.save()
+        await self.send({"type": "accept_channel", "to_self_delay": d["remote_delay"], "minimum_depth": d["min_depth"],
+                         "keys": d["local_keys"], "first_revocation_hash": self.keys.revocation_hash(0).hex()})
+        fc = await self.recv("funding_created")
+        d.update(funding_txid=fc["funding_txid"], funding_vout=fc["funding_vout"])
+        d["snap"] = {"bal": {"opener": d["funding_sat"] * 1000, "accepter": 0}, "htlcs": [], "next_htlc_id": 0}
+        ltx = self.ch.verify_local_commitment(0, d["snap"], bytes.fromhex(fc["sig"]), {})
+        self.set_local_commit(0, d["snap"], fc["sig"], {}, ltx)
+        rtx, sig, _ = self.ch.sign_remote_commitment(0, d["snap"], bytes.fromhex(d["remote_rev_hashes"]["0"]))
+        self.record_remote_commit(rtx, 0, d["snap"])
+        d["remote_commit_txid"] = rtx.txid_hex
+        d["remote_n"] = 0
+        d["state"] = "AWAITING_FUNDING"
+        self.save()
+        await self.send({"type": "funding_signed", "sig": sig.hex()})
+
+    async def cmd_funding_locked(self, height):
+        d = self.d
+        if d.get("sent_ready"):
+            return
+        d["funding_height"] = height
+        d["sent_ready"] = True
+        self.save()
+        await self.send({"type": "channel_ready", "next_revocation_hash": self.keys.revocation_hash(1).hex()})
+        self.maybe_normal()
+        self.save()
+
+    def record_remote_commit(self, tx, n, snap):
+        self.d.setdefault("remote_commits", {})[tx.txid_hex] = {
+            "n": n, "snap": copy.deepcopy(snap), "rev_hash": self.d["remote_rev_hashes"][str(n)]}
+
+    def set_local_commit(self, n, snap, sig, htlc_sigs, tx):
+        lc = {"n": n, "snap": copy.deepcopy(snap), "sig": sig, "htlc_sigs": htlc_sigs, "txid": tx.txid_hex}
+        self.d["local_commit"] = lc
+        self.d.setdefault("local_history", {})[str(n)] = lc
+        self.d["local_n"] = n
+
+    # ---------------------------------------------------------------- updates
+    def apply_update(self, snap, u, proposer):
+        t = u["type"]
+        if t == "update_add_htlc":
+            if u["id"] != snap["next_htlc_id"]:
+                raise ProtocolError(f"HTLC id {u['id']}, expected {snap['next_htlc_id']}")
+            if u["amount_msat"] <= 0 or u["amount_msat"] > snap["bal"][proposer]:
+                raise ProtocolError("HTLC amount out of range")
+            if len(bytes.fromhex(u["payment_hash"])) != 32:
+                raise ProtocolError("bad payment hash")
+            snap["next_htlc_id"] += 1
+            snap["bal"][proposer] -= u["amount_msat"]
+            snap["htlcs"].append({"id": u["id"], "offerer": proposer, "amount_msat": u["amount_msat"],
+                                  "payment_hash": u["payment_hash"], "cltv_expiry": u["cltv_expiry"]})
+        elif t in ("update_fulfill_htlc", "update_fail_htlc"):
+            h, = [h for h in snap["htlcs"] if h["id"] == u["id"]]
+            u["payment_hash"] = h["payment_hash"]
+            if h["offerer"] == proposer:
+                raise ProtocolError("only the receiver of an HTLC settles it")
+            if t == "update_fulfill_htlc":
+                if sha256(bytes.fromhex(u["preimage"])).hex() != h["payment_hash"]:
+                    raise ProtocolError("wrong preimage")
+                snap["bal"][proposer] += h["amount_msat"]
+                self.d.setdefault("preimages", {})[h["payment_hash"]] = u["preimage"]
+            else:
+                snap["bal"][h["offerer"]] += h["amount_msat"]
+            snap["htlcs"].remove(h)
+        else:
+            raise ProtocolError(f"not an update: {t}")
+
+    def remote_rev_hash(self, n):
+        return bytes.fromhex(self.d["remote_rev_hashes"][str(n)])
+
+    def process_raa(self, raa):
+        d = self.d
+        old = d["remote_n"]
+        secret = bytes.fromhex(raa["secret"])
+        if sha256(secret) != self.remote_rev_hash(old):
+            raise ProtocolError(f"secret does not match revocation hash of commitment {old}")
+        d.setdefault("remote_secrets", {})[str(old)] = raa["secret"]
+        d["remote_rev_hashes"][str(old + 2)] = raa["next_revocation_hash"]
+        d["remote_n"] = old + 1
+        d["remote_commit_txid"], = [t for t, rc in d["remote_commits"].items() if rc["n"] == old + 1]
+
+    async def sign_and_send_commitment(self, snap):
+        rn = self.d["remote_n"] + 1
+        rtx, sig, htlc_sigs = await asyncio.to_thread(self.ch.sign_remote_commitment, rn, snap, self.remote_rev_hash(rn))
+        self.record_remote_commit(rtx, rn, snap)
+        self.save()
+        await self.send({"type": "commitment_signed", "sig": sig.hex(), "htlc_sigs": htlc_sigs})
+
+    async def accept_commitment_and_revoke(self, snap, cs):
+        d = self.d
+        ln = d["local_n"] + 1
+        sig = bytes.fromhex(cs["sig"])
+        tx = self.ch.verify_local_commitment(ln, snap, sig, cs["htlc_sigs"])
+        self.set_local_commit(ln, snap, cs["sig"], cs["htlc_sigs"], tx)
+        d["snap"] = copy.deepcopy(snap)
+        self.save()
+        await self.send({"type": "revoke_and_ack", "secret": self.keys.per_commitment_secret(ln - 1).hex(),
+                         "next_revocation_hash": self.keys.revocation_hash(ln + 1).hex()})
+
+    async def propose_round(self, updates):
+        if self.d["state"] != "NORMAL":
+            raise ProtocolError(f"channel is {self.d['state']}")
+        snap = copy.deepcopy(self.d["snap"])
+        for u in updates:
+            self.apply_update(snap, u, self.me)
+        for u in updates:
+            await self.send(dict(u))
+        await self.sign_and_send_commitment(snap)
+        self.process_raa(await self.recv("revoke_and_ack"))
+        self.save()
+        await self.accept_commitment_and_revoke(snap, await self.recv("commitment_signed"))
+        self.after_round(updates, self.me)
+
+    async def respond_round(self, first):
+        updates = [first]
+        while True:
+            m = await self.recv("update_add_htlc", "update_fulfill_htlc", "update_fail_htlc", "commitment_signed")
+            if m["type"] == "commitment_signed":
+                break
+            updates.append(m)
+        snap = copy.deepcopy(self.d["snap"])
+        for u in updates:
+            self.apply_update(snap, u, self.them)
+        await self.accept_commitment_and_revoke(snap, m)
+        await self.sign_and_send_commitment(snap)
+        self.process_raa(await self.recv("revoke_and_ack"))
+        self.save()
+        self.after_round(updates, self.them)
+
+    def after_round(self, updates, proposer):
+        for u in updates:
+            if u["type"] == "update_fulfill_htlc" and proposer == self.them:
+                fut = self.node.payments.get(sha256(bytes.fromhex(u["preimage"])).hex())
+                if fut and not fut.done():
+                    fut.set_result(u["preimage"])
+            elif u["type"] == "update_fail_htlc" and proposer == self.them:
+                fut = self.node.payments.get(u.get("payment_hash"))
+                if fut and not fut.done():
+                    fut.set_exception(ProtocolError("payment failed"))
+            elif u["type"] == "update_add_htlc" and proposer == self.them:
+                inv = self.node.invoices.get(u["payment_hash"])
+                height = self.rpc.getblockcount()
+                if inv and inv.get("hold"):
+                    inv["status"] = "held"
+                    inv["htlc"] = [self.d["channel_id"], u["id"]]
+                    self.node.save_invoices()
+                elif inv and u["amount_msat"] >= inv["amount_msat"] and u["cltv_expiry"] >= height + MIN_FINAL_CLTV:
+                    self.command("settle", {"type": "update_fulfill_htlc", "id": u["id"], "preimage": inv["preimage"]})
+                    inv["status"] = "paid"
+                    self.node.save_invoices()
+                else:
+                    self.command("settle", {"type": "update_fail_htlc", "id": u["id"]})
+        self.save()
+
+    @property
+    def me(self):
+        return "opener" if self.d["is_opener"] else "accepter"
+
+    @property
+    def them(self):
+        return other(self.me)
+
+    async def cmd_pay(self, amount_msat, payment_hash, cltv_expiry):
+        u = {"type": "update_add_htlc", "id": self.d["snap"]["next_htlc_id"], "amount_msat": amount_msat,
+             "payment_hash": payment_hash, "cltv_expiry": cltv_expiry}
+        await self.propose_round([u])
+        return u["id"]
+
+    async def cmd_settle(self, u):
+        await self.propose_round([u])
+
+    # ---------------------------------------------------------------- closing
+    def wallet_spk(self):
+        addr = self.rpc.getnewaddress("", "bech32m")
+        return self.rpc.getaddressinfo(addr)["scriptPubKey"]
+
+    async def cmd_close(self, leaf="pqc"):
+        d = self.d
+        if d["state"] != "NORMAL" or d["snap"]["htlcs"]:
+            raise ProtocolError("close needs a NORMAL channel without HTLCs")
+        d["shutdown"] = {self.me: self.wallet_spk()}
+        d["state"] = "SHUTDOWN"
+        self.save()
+        await self.send({"type": "shutdown", "scriptpubkey": d["shutdown"][self.me]})
+        m = await self.recv("shutdown")
+        d["shutdown"][self.them] = m["scriptpubkey"]
+        fee = self.ch.closing_fee(leaf)
+        tx = self.ch.closing_tx(fee)
+        sig = self.ch.closing_sign(tx, leaf)
+        self.save()
+        await self.send({"type": "closing_signed", "fee_sat": fee, "leaf": leaf, "sig": sig.hex()})
+        m = await self.recv("closing_signed")
+        return self.finish_close(tx, leaf, sig, bytes.fromhex(m["sig"]))
+
+    async def respond_close(self, msg):
+        d = self.d
+        if d["snap"]["htlcs"]:
+            raise ProtocolError("cannot close with HTLCs")
+        d["shutdown"] = {self.them: msg["scriptpubkey"], self.me: self.wallet_spk()}
+        d["state"] = "SHUTDOWN"
+        self.save()
+        await self.send({"type": "shutdown", "scriptpubkey": d["shutdown"][self.me]})
+        cs = await self.recv("closing_signed")
+        leaf = cs["leaf"]
+        fee = self.ch.closing_fee(leaf)
+        if cs["fee_sat"] != fee:
+            raise ProtocolError(f"closing fee {cs['fee_sat']}, expected {fee}")
+        tx = self.ch.closing_tx(fee)
+        their = bytes.fromhex(cs["sig"])
+        if not self.ch.closing_verify(tx, leaf, their):
+            raise ProtocolError("bad closing signature")
+        sig = self.ch.closing_sign(tx, leaf)
+        res = self.finish_close(tx, leaf, sig, their)
+        await self.send({"type": "closing_signed", "fee_sat": fee, "leaf": leaf, "sig": sig.hex()})
+        return res
+
+    def finish_close(self, tx, leaf, local_sig, remote_sig):
+        if not self.ch.closing_verify(tx, leaf, remote_sig):
+            raise ProtocolError("bad closing signature")
+        chanmod.set_witness(tx, 0, self.ch.funding_witness(local_sig, remote_sig), self.ch.funding_info().leaves[leaf])
+        txid = self.broadcast(tx, "closing")
+        self.d["state"] = "CLOSING"
+        self.d["closing_txid"] = txid
+        self.save()
+        return {"closing_txid": txid, "leaf": leaf, "vsize": tx.get_vsize()}
+
+    def broadcast(self, tx, what):
+        hexed = tx.serialize().hex()
+        try:
+            txid = self.rpc.sendrawtransaction(hexed)
+        except RPCError as e:
+            if "already" in str(e) or e.code == -27:
+                return tx.txid_hex
+            raise
+        log.info("broadcast %s %s (%d vB)", what, txid, tx.get_vsize())
+        self.d.setdefault("broadcasts", []).append({"what": what, "txid": txid, "vsize": tx.get_vsize()})
+        return txid
+
+    # ---------------------------------------------------------------- unilateral
+    async def cmd_forceclose(self):
+        tx, _ = await asyncio.to_thread(self.ch.signed_local_commitment, self.d["local_commit"])
+        txid = self.broadcast(tx, f"commitment {self.d['local_commit']['n']}")
+        self.d["state"] = "FORCE_CLOSING"
+        self.save()
+        return {"txid": txid, "n": self.d["local_commit"]["n"], "vsize": tx.get_vsize()}
+
+    async def cmd_cheat(self, n):
+        """Broadcast our revoked commitment n. For demonstrating the penalty only."""
+        lc = self.d["local_history"][str(n)]
+        tx, _ = await asyncio.to_thread(self.ch.signed_local_commitment, lc)
+        txid = self.broadcast(tx, f"REVOKED commitment {n}")
+        self.d["state"] = "FORCE_CLOSING"
+        self.save()
+        return {"txid": txid, "n": n, "vsize": tx.get_vsize()}
+
+    def local_commit_by_txid(self, txid):
+        for lc in self.d.get("local_history", {}).values():
+            if lc["txid"] == txid:
+                return lc
+        return None
+
+    def add_job(self, job):
+        job["done"] = False
+        self.d.setdefault("jobs", []).append(job)
+
+    async def cmd_funding_spent(self, txhex, height):
+        d = self.d
+        tx = tx_from_hex(txhex)
+        txid = tx.txid_hex
+        if d.get("spending_txid") == txid:
+            return
+        d["spending_txid"] = txid
+        log.info("funding of %s spent by %s", d["channel_id"][:8], txid)
+        lc = self.local_commit_by_txid(txid)
+        rc = d.get("remote_commits", {}).get(txid)
+        if lc is not None:
+            d["close_kind"] = "local_commitment"
+            self.plan_local_commitment(lc, txid)
+        elif rc is not None and str(rc["n"]) in d.get("remote_secrets", {}):
+            d["close_kind"] = "revoked_remote_commitment"
+            self.penalize(rc, txid)
+        elif rc is not None:
+            d["close_kind"] = "remote_commitment"
+            self.plan_remote_commitment(rc, txid)
+        else:
+            d["close_kind"] = "cooperative"
+            d["state"] = "CLOSED"
+        self.save()
+
+    def plan_local_commitment(self, lc, txid):
+        rev_hash = self.keys.revocation_hash(lc["n"])
+        tx, outs = self.ch.commitment("local", lc["n"], lc["snap"], rev_hash)
+        assert tx.txid_hex == txid
+        for i, o in enumerate(outs):
+            if o["kind"] == "to_local":
+                self.add_job({"kind": "local_delayed", "parent": txid, "vout": i, "n": lc["n"], "csv": self.d["local_delay"]})
+            elif o["kind"] == "htlc":
+                h = o["htlc"]
+                if h["offerer"] == self.me:
+                    self.add_job({"kind": "htlc_tx", "parent": txid, "vout": i, "n": lc["n"], "htlc_id": h["id"], "cltv": h["cltv_expiry"]})
+                elif h["payment_hash"] in self.d.get("preimages", {}) or h["payment_hash"] in self.node.invoices:
+                    self.add_job({"kind": "htlc_tx", "parent": txid, "vout": i, "n": lc["n"], "htlc_id": h["id"]})
+
+    def plan_remote_commitment(self, rc, txid):
+        tx, outs = self.ch.commitment("remote", rc["n"], rc["snap"], bytes.fromhex(rc["rev_hash"]))
+        assert tx.txid_hex == txid
+        for i, o in enumerate(outs):
+            if o["kind"] == "to_remote":
+                self.add_job({"kind": "remote_to_us", "parent": txid, "vout": i, "rc_n": rc["n"]})
+            elif o["kind"] == "htlc":
+                h = o["htlc"]
+                if h["offerer"] == self.me:
+                    self.add_job({"kind": "remote_htlc_timeout", "parent": txid, "vout": i, "rc_n": rc["n"], "cltv": h["cltv_expiry"]})
+                else:
+                    self.add_job({"kind": "remote_htlc_success", "parent": txid, "vout": i, "rc_n": rc["n"]})
+        self.d["state"] = "CLOSING"
+
+    def penalize(self, rc, txid):
+        secret = bytes.fromhex(self.d["remote_secrets"][str(rc["n"])])
+        tx, outs = self.ch.commitment("remote", rc["n"], rc["snap"], bytes.fromhex(rc["rev_hash"]))
+        assert tx.txid_hex == txid
+        inputs = []
+        for i, o in enumerate(outs):
+            if o["kind"] == "to_remote":
+                inputs.append(self.sweep_input(txid, i, tx.vout[i], o["tree"].leaves["pqc"], "payment"))
+            else:
+                inputs.append(self.sweep_input(txid, i, tx.vout[i], o["tree"].leaves["revoke"], "revocation", top=[secret]))
+        sweep = build_sweep(inputs, bytes.fromhex(self.wallet_spk()), self.d["feerate"])
+        stxid = self.broadcast(sweep, f"penalty for revoked commitment {rc['n']}")
+        self.d["penalty_txid"] = stxid
+        self.d["state"] = "CLOSED"
+
+    def sweep_input(self, txid, vout, txout, leaf, role, top=(), sequence=SEQUENCE_RBF, cltv=0):
+        signer = self.keys.shrincs[role]
+        return {"txid": txid, "vout": vout, "txout": txout, "leaf": leaf, "sequence": sequence, "top": list(top),
+                "cltv": cltv, "signer": lambda m: signer.sign(m) + bytes([SIGHASH_ALL])}
+
+    def confirmations(self, txid):
+        try:
+            return self.rpc.getrawtransaction(txid, True).get("confirmations", 0)
+        except RPCError:
+            return -1
+
+    async def cmd_tick(self, height):
+        self.tick_pending = False
+        changed = False
+        for job in self.d.get("jobs", []):
+            if job["done"]:
+                continue
+            conf = self.confirmations(job["parent"])
+            if conf >= 1 and self.rpc.gettxout(job["parent"], job.get("vout", 0), True) is None:
+                job["done"] = True
+                job["txid"] = None
+                job["note"] = "spent by another transaction"
+                changed = True
+                continue
+            if conf < max(1, job.get("csv", 0)) or height < job.get("cltv", 0):
+                continue
+            try:
+                job["txid"] = await asyncio.to_thread(self.run_job, job)
+                job["done"] = True
+                changed = True
+            except Exception as e:
+                log.error("job %s: %s\n%s", job["kind"], e, traceback.format_exc())
+        if changed:
+            jobs = self.d.get("jobs", [])
+            if all(j["done"] for j in jobs) and self.d["state"] in ("FORCE_CLOSING", "CLOSING"):
+                self.d["state"] = "CLOSED"
+            self.save()
+
+    def run_job(self, job):
+        ch = self.ch
+        dest = bytes.fromhex(self.wallet_spk())
+        feerate = self.d["feerate"]
+        k = job["kind"]
+        if k == "local_delayed":
+            lc = self.d["local_history"][str(job["n"])]
+            tx, outs = ch.commitment("local", lc["n"], lc["snap"], self.keys.revocation_hash(lc["n"]))
+            leaf = outs[job["vout"]]["tree"].leaves["delayed"]
+            inp = self.sweep_input(job["parent"], job["vout"], tx.vout[job["vout"]], leaf, "delayed", sequence=self.d["local_delay"])
+            return self.broadcast(build_sweep([inp], dest, feerate), "to_local sweep")
+        if k == "htlc_tx":
+            lc = self.d["local_history"][str(job["n"])]
+            rev_hash = self.keys.revocation_hash(lc["n"])
+            tx, outs = ch.commitment("local", lc["n"], lc["snap"], rev_hash)
+            htx = ch.htlc_txs("local", tx, outs, rev_hash)[job["htlc_id"]]
+            ph = htx["htlc"]["payment_hash"]
+            preimage = None
+            if not htx["offered"]:
+                preimage = bytes.fromhex(self.d.get("preimages", {}).get(ph) or self.node.invoices[ph]["preimage"])
+            stx = ch.signed_htlc_tx(lc, htx, preimage)
+            txid = self.broadcast(stx, ("HTLC-timeout" if htx["offered"] else "HTLC-success") + f" for HTLC {job['htlc_id']}")
+            self.add_job({"kind": "htlc_out", "parent": txid, "n": lc["n"], "csv": self.d["local_delay"]})
+            return txid
+        if k == "htlc_out":
+            tree = ch.delayed_tree("local", self.keys.revocation_hash(job["n"]))
+            txout = tx_from_hex(self.rpc.getrawtransaction(job["parent"])).vout[0]
+            inp = self.sweep_input(job["parent"], 0, txout, tree.leaves["delayed"], "delayed", sequence=self.d["local_delay"])
+            return self.broadcast(build_sweep([inp], dest, feerate), "HTLC output sweep")
+        rc = [r for r in self.d["remote_commits"].values() if r["n"] == job["rc_n"]][0]
+        tx, outs = ch.commitment("remote", rc["n"], rc["snap"], bytes.fromhex(rc["rev_hash"]))
+        o = outs[job["vout"]]
+        if k == "remote_to_us":
+            inp = self.sweep_input(job["parent"], job["vout"], tx.vout[job["vout"]], o["tree"].leaves["pqc"], "payment")
+            return self.broadcast(build_sweep([inp], dest, feerate), "to_remote sweep")
+        if k == "remote_htlc_success":
+            ph = o["htlc"]["payment_hash"]
+            pre = self.d.get("preimages", {}).get(ph) or self.node.invoices.get(ph, {}).get("preimage")
+            if pre is None:
+                raise ValueError("no preimage")
+            inp = self.sweep_input(job["parent"], job["vout"], tx.vout[job["vout"]], o["tree"].leaves["success"], "htlc", top=[bytes.fromhex(pre)])
+            return self.broadcast(build_sweep([inp], dest, feerate), "HTLC claim with preimage")
+        if k == "remote_htlc_timeout":
+            inp = self.sweep_input(job["parent"], job["vout"], tx.vout[job["vout"]], o["tree"].leaves["timeout"], "htlc", cltv=job["cltv"])
+            return self.broadcast(build_sweep([inp], dest, feerate), "HTLC timeout claim")
+        raise ValueError(k)
+
+    # ---------------------------------------------------------------- summary
+    def summary(self):
+        d = self.d
+        snap = d.get("snap", {"bal": {"opener": 0, "accepter": 0}, "htlcs": []})
+        return {
+            "channel_id": d["channel_id"], "peer_id": d["peer_id"], "state": d["state"],
+            "is_opener": d["is_opener"], "capacity_sat": d.get("funding_sat"),
+            "local_msat": snap["bal"][self.me], "remote_msat": snap["bal"][self.them],
+            "htlcs": snap["htlcs"], "local_n": d.get("local_n"), "remote_n": d.get("remote_n"),
+            "funding": f"{d.get('funding_txid')}:{d.get('funding_vout')}",
+            "local_commit_txid": d.get("local_commit", {}).get("txid"),
+            "closing_txid": d.get("closing_txid"), "spending_txid": d.get("spending_txid"),
+            "close_kind": d.get("close_kind"), "penalty_txid": d.get("penalty_txid"),
+            "jobs": d.get("jobs", []), "broadcasts": d.get("broadcasts", []),
+            "shrincs_counters": {r: s.next for r, s in self.keys.shrincs.items()} if self.keys else None,
+        }
+
+
+class Node:
+    def __init__(self, args):
+        self.datadir = os.path.abspath(args.datadir)
+        os.makedirs(os.path.join(self.datadir, "channels"), exist_ok=True)
+        seed_path = os.path.join(self.datadir, "seed")
+        if not os.path.exists(seed_path):
+            _atomic_write(seed_path, secrets.token_hex(32))
+        with open(seed_path) as f:
+            self.seed = bytes.fromhex(f.read().strip())
+        self.node_id = sha256(self.seed + b"pqln/node_id").hex()
+        self.network = args.network
+        self.rpc = BitcoinRPC(args.bitcoin_datadir, args.network, args.rpcport, args.wallet)
+        self.peer_port = args.peer_port
+        self.control_port = args.control_port
+        self.feerate = args.feerate
+        self.delay = args.delay
+        self.min_depth = args.min_depth
+        self.poll = args.poll
+        self.peers = {}
+        self.channels = {}
+        self.payments = {}
+        self.invoices_path = os.path.join(self.datadir, "invoices.json")
+        self.invoices = json.load(open(self.invoices_path)) if os.path.exists(self.invoices_path) else {}
+        for name in sorted(os.listdir(os.path.join(self.datadir, "channels"))):
+            if name.endswith(".json"):
+                with open(os.path.join(self.datadir, "channels", name)) as f:
+                    d = json.load(f)
+                self.channels[d["channel_id"]] = ChannelRuntime(self, d)
+
+    def save_invoices(self):
+        _atomic_write(self.invoices_path, json.dumps(self.invoices, indent=1))
+
+    def next_index(self):
+        path = os.path.join(self.datadir, "next_index")
+        n = int(open(path).read()) if os.path.exists(path) else 0
+        _atomic_write(path, str(n + 1))
+        return n
+
+    def dispatch(self, peer, msg):
+        cid = msg.get("channel_id")
+        rt = self.channels.get(cid)
+        if rt is None:
+            if msg["type"] != "open_channel":
+                log.warning("message %s for unknown channel %s", msg["type"], cid)
+                return
+            rt = ChannelRuntime(self, {"channel_id": cid, "peer_id": peer.node_id, "is_opener": False,
+                                       "chan_index": self.next_index(), "state": "OPENING"})
+            self.channels[cid] = rt
+            asyncio.get_running_loop().create_task(rt.worker())
+        rt.q.put_nowait(("msg", msg))
+
+    # ---------------------------------------------------------------- control
+    async def control(self, method, params):
+        if method == "getinfo":
+            return {"node_id": self.node_id, "network": self.network, "peer_port": self.peer_port,
+                    "height": self.rpc.getblockcount(), "peers": list(self.peers),
+                    "channels": len(self.channels)}
+        if method == "connect":
+            host, port = params
+            reader, writer = await asyncio.open_connection(host, int(port))
+            peer = Peer(self, reader, writer)
+            asyncio.get_running_loop().create_task(self.run_peer(peer))
+            for _ in range(100):
+                if peer.node_id:
+                    return {"node_id": peer.node_id}
+                await asyncio.sleep(0.05)
+            raise ProtocolError("no init from peer")
+        if method == "open":
+            peer_id, funding_sat = params
+            if peer_id not in self.peers:
+                raise ProtocolError("peer not connected")
+            cid = secrets.token_hex(32)
+            rt = ChannelRuntime(self, {"channel_id": cid, "peer_id": peer_id, "is_opener": True,
+                                       "chan_index": self.next_index(), "state": "OPENING",
+                                       "funding_sat": int(funding_sat), "feerate": self.feerate,
+                                       "dust_limit": DUST_LIMIT, "remote_delay": self.delay})
+            self.channels[cid] = rt
+            asyncio.get_running_loop().create_task(rt.worker())
+            return await rt.command("open", int(funding_sat))
+        if method == "listchannels":
+            return [rt.summary() for rt in self.channels.values()]
+        if method == "invoice":
+            amount_msat = params[0]
+            hold = len(params) > 1 and params[1] in (True, "true", "hold")
+            preimage = secrets.token_bytes(32)
+            ph = sha256(preimage).hex()
+            self.invoices[ph] = {"preimage": preimage.hex(), "amount_msat": int(amount_msat), "status": "unpaid", "hold": hold}
+            self.save_invoices()
+            return {"invoice": f"pqln:{self.node_id}:{int(amount_msat)}:{ph}", "payment_hash": ph}
+        if method == "pay":
+            _, node_id, amount_msat, ph = params[0].split(":")
+            rts = [rt for rt in self.channels.values() if rt.d["peer_id"] == node_id and rt.d["state"] == "NORMAL"
+                   and (len(params) < 2 or rt.d["channel_id"].startswith(params[1]))]
+            if not rts:
+                raise ProtocolError("no NORMAL channel with the payee")
+            rt = rts[0]
+            fut = asyncio.get_running_loop().create_future()
+            self.payments[ph] = fut
+            cltv = self.rpc.getblockcount() + CLTV_DELTA
+            await rt.command("pay", int(amount_msat), ph, cltv)
+            preimage = await asyncio.wait_for(fut, 600)
+            return {"preimage": preimage, "payment_hash": ph, "channel_id": rt.d["channel_id"]}
+        if method == "payasync":
+            # Add the HTLC and return without waiting for the payee (for hold invoices).
+            _, node_id, amount_msat, ph = params[0].split(":")
+            rt, = [rt for rt in self.channels.values() if rt.d["peer_id"] == node_id and rt.d["state"] == "NORMAL"][:1]
+            self.payments[ph] = asyncio.get_running_loop().create_future()
+            cltv = self.rpc.getblockcount() + CLTV_DELTA
+            hid = await rt.command("pay", int(amount_msat), ph, cltv)
+            return {"htlc_id": hid, "cltv_expiry": cltv, "channel_id": rt.d["channel_id"]}
+        if method in ("close", "forceclose", "cheat"):
+            cid = params[0]
+            rt, = [rt for c, rt in self.channels.items() if c.startswith(cid)]
+            return await rt.command(method, *params[1:])
+        raise ProtocolError(f"unknown method {method}")
+
+    async def handle_control(self, reader, writer):
+        try:
+            req = json.loads(await reader.readline())
+            try:
+                res = {"result": await self.control(req["method"], req.get("params", []))}
+            except Exception as e:
+                log.error("control %s: %s\n%s", req.get("method"), e, traceback.format_exc())
+                res = {"error": f"{type(e).__name__}: {e}"}
+            writer.write((json.dumps(res) + "\n").encode())
+            await writer.drain()
+        finally:
+            writer.close()
+
+    async def run_peer(self, peer):
+        try:
+            await peer.run()
+        except Exception as e:
+            log.error("peer: %s", e)
+
+    async def on_peer(self, reader, writer):
+        await self.run_peer(Peer(self, reader, writer))
+
+    # ---------------------------------------------------------------- chain
+    def find_spender(self, txid, vout, from_height):
+        for mtxid in self.rpc.getrawmempool():
+            t = self.rpc.getrawtransaction(mtxid, True)
+            if any(i.get("txid") == txid and i.get("vout") == vout for i in t["vin"]):
+                return t["hex"], None
+        tip = self.rpc.getblockcount()
+        for h in range(from_height, tip + 1):
+            blk = self.rpc.getblock(self.rpc.getblockhash(h), 2)
+            for t in blk["tx"]:
+                if any(i.get("txid") == txid and i.get("vout") == vout for i in t["vin"]):
+                    return t["hex"], h
+        return None, None
+
+    async def watcher(self):
+        last = None
+        while True:
+            try:
+                height = self.rpc.getblockcount()
+                for rt in list(self.channels.values()):
+                    d = rt.d
+                    if rt.keys is None or not d.get("funding_txid") or d["state"] == "OPENING":
+                        continue
+                    if d["state"] == "AWAITING_FUNDING" and not d.get("sent_ready"):
+                        conf = rt.confirmations(d["funding_txid"])
+                        if conf >= d["min_depth"]:
+                            ftx = self.rpc.getrawtransaction(d["funding_txid"], True)
+                            out = ftx["vout"][d["funding_vout"]]
+                            if out["scriptPubKey"]["hex"] != bytes(rt.ch.funding_info().scriptPubKey).hex() or \
+                                    round(out["value"] * 1e8) != d["funding_sat"]:
+                                log.error("funding output does not match the channel")
+                                continue
+                            rt.command("funding_locked", height - conf + 1)
+                    if not d.get("spending_txid") and rt.confirmations(d["funding_txid"]) >= 0:
+                        if self.rpc.gettxout(d["funding_txid"], d["funding_vout"], True) is None:
+                            start = d.get("funding_height") or max(0, height - 50)
+                            txhex, h = self.find_spender(d["funding_txid"], d["funding_vout"], start)
+                            if txhex:
+                                rt.command("funding_spent", txhex, h)
+                    if not rt.tick_pending and any(not j["done"] for j in d.get("jobs", [])):
+                        rt.tick_pending = True
+                        rt.command("tick", height)
+                last = height
+            except Exception as e:
+                log.error("watcher: %s\n%s", e, traceback.format_exc())
+            await asyncio.sleep(self.poll)
+
+    async def run(self):
+        loop = asyncio.get_running_loop()
+        for rt in self.channels.values():
+            loop.create_task(rt.worker())
+        await asyncio.start_server(self.on_peer, "127.0.0.1", self.peer_port)
+        await asyncio.start_server(self.handle_control, "127.0.0.1", self.control_port)
+        loop.create_task(self.watcher())
+        log.info("node %s: peers on %d, control on %d", self.node_id, self.peer_port, self.control_port)
+        await asyncio.Event().wait()
+
+
+def main():
+    p = argparse.ArgumentParser(description="SHRINCS Lightning node (prototype)")
+    p.add_argument("--datadir", required=True)
+    p.add_argument("--network", default="regtest", choices=["regtest", "signet"])
+    p.add_argument("--bitcoin-datadir", required=True)
+    p.add_argument("--rpcport", type=int, required=True)
+    p.add_argument("--wallet", required=True)
+    p.add_argument("--peer-port", type=int, required=True)
+    p.add_argument("--control-port", type=int, required=True)
+    p.add_argument("--feerate", type=int, default=2, help="sat/vB for commitments, HTLC transactions and sweeps")
+    p.add_argument("--delay", type=int, default=6, help="to_self_delay we ask of the peer")
+    p.add_argument("--min-depth", type=int, default=1)
+    p.add_argument("--poll", type=float, default=1.0)
+    args = p.parse_args()
+    os.makedirs(args.datadir, exist_ok=True)
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
+                        handlers=[logging.FileHandler(os.path.join(args.datadir, "node.log")), logging.StreamHandler()])
+    asyncio.run(Node(args).run())
+
+
+if __name__ == "__main__":
+    main()

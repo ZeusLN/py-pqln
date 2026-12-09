@@ -1,0 +1,309 @@
+"""Transactions of a channel, built from its state, and their signatures.
+
+A channel's state is a dict persisted as JSON. The balances and HTLCs that a
+commitment pays are a snapshot:
+
+    {"bal": {"opener": msat, "accepter": msat},
+     "htlcs": [{"id", "offerer", "amount_msat", "payment_hash", "cltv_expiry"}]}
+
+Parties are named "opener" and "accepter" in snapshots, so both sides build
+byte-identical transactions. "local" and "remote" are relative to this node.
+
+Fees are fixed in advance, so they are sized for the largest signature each
+witness can hold: a stateful SHRINCS signature of a depth-8 balanced tree (660
+bytes, plus the hash type), never a stateless one (5777)."""
+import hashlib
+
+from . import scripts
+from .fw import (
+    KEY_TYPE_SHRINCS,
+    LEAF_VERSION_PQC,
+    COutPoint,
+    CTransaction,
+    CTxIn,
+    CTxInWitness,
+    CTxOut,
+    SIGHASH_ALL,
+    p2mr_control_block,
+    p2mr_sighash,
+)
+from .keys import ECC_SIG_SIZE, PQC_SIG_SIZE, verify_ecc, verify_pqc
+
+DUST_LIMIT = 546
+SEQUENCE_RBF = 0xfffffffd
+
+
+def other(party):
+    return "accepter" if party == "opener" else "opener"
+
+
+def key_version(leaf):
+    return KEY_TYPE_SHRINCS if leaf.version == LEAF_VERSION_PQC else 0
+
+
+def dummy_sig(leaf):
+    return bytes(PQC_SIG_SIZE if leaf.version == LEAF_VERSION_PQC else ECC_SIG_SIZE)
+
+
+def set_witness(tx, i, stack, leaf):
+    while len(tx.wit.vtxinwit) < len(tx.vin):
+        tx.wit.vtxinwit.append(CTxInWitness())
+    tx.wit.vtxinwit[i].scriptWitness.stack = list(stack) + [bytes(leaf.script), p2mr_control_block(leaf)]
+
+
+def vsize_with(tx, witnesses):
+    """vsize of tx with the given (stack, leaf) witness per input, without changing tx."""
+    t = CTransaction(tx)
+    for i, (stack, leaf) in enumerate(witnesses):
+        set_witness(t, i, stack, leaf)
+    return t.get_vsize()
+
+
+def sighash(tx, spent, i, leaf):
+    return p2mr_sighash(tx, spent, SIGHASH_ALL, i, leaf, key_version=key_version(leaf))
+
+
+def bip69_key(out):
+    return (out["amount"], bytes(out["tree"].scriptPubKey) if out.get("tree") else out["spk"], out.get("cltv", 0))
+
+
+class Channel:
+    def __init__(self, d, keys):
+        self.d = d
+        self.keys = keys
+        self.me = "opener" if d["is_opener"] else "accepter"
+        self.them = other(self.me)
+
+    # ---- keys ----
+    def pub(self, side, role):
+        return bytes.fromhex(self.d[side + "_keys"][role])
+
+    def side_of(self, party):
+        return "local" if party == self.me else "remote"
+
+    def delay_of(self, side):
+        """The blocks the holder `side` waits for its own outputs (set by the other side)."""
+        return self.d[side + "_delay"]
+
+    # ---- funding ----
+    def funding_info(self):
+        return scripts.funding_tree(self.pub("local", "funding"), self.pub("remote", "funding"),
+                                    self.pub("local", "funding_ecc"), self.pub("remote", "funding_ecc"))
+
+    def funding_txout(self):
+        return CTxOut(self.d["funding_sat"], self.funding_info().scriptPubKey)
+
+    def funding_outpoint(self):
+        return COutPoint(int(self.d["funding_txid"], 16), self.d["funding_vout"])
+
+    def local_first(self):
+        return scripts.funding_order(self.pub("local", "funding"), self.pub("remote", "funding"))
+
+    def funding_witness(self, local_sig, remote_sig):
+        """The stack for `<k1> CHECKSIGVERIFY <k2> CHECKSIG`: k2's signature, then k1's."""
+        return [remote_sig, local_sig] if self.local_first() else [local_sig, remote_sig]
+
+    # ---- commitments ----
+    def obscure(self):
+        o = self.pub("local" if self.me == "opener" else "remote", "payment")
+        a = self.pub("remote" if self.me == "opener" else "local", "payment")
+        return int.from_bytes(hashlib.sha256(o + a).digest()[-6:], "big")
+
+    def commitment_number_of(self, tx):
+        if len(tx.vin) != 1 or tx.vin[0].nSequence >> 24 != 0x80 or tx.nLockTime >> 24 != 0x20:
+            return None
+        obscured = ((tx.vin[0].nSequence & 0xffffff) << 24) | (tx.nLockTime & 0xffffff)
+        return obscured ^ self.obscure()
+
+    def htlc_tree(self, holder, h, rev_hash):
+        hp = self.me if holder == "local" else self.them
+        cp_side = "remote" if holder == "local" else "local"
+        ph = bytes.fromhex(h["payment_hash"])
+        if h["offerer"] == hp:
+            return scripts.offered_htlc_tree(ph, self.pub(holder, "htlc"), self.pub(cp_side, "htlc"),
+                                             rev_hash, self.pub(cp_side, "revocation"))
+        return scripts.received_htlc_tree(ph, h["cltv_expiry"], self.pub(holder, "htlc"), self.pub(cp_side, "htlc"),
+                                          rev_hash, self.pub(cp_side, "revocation"))
+
+    def delayed_tree(self, holder, rev_hash):
+        cp_side = "remote" if holder == "local" else "local"
+        return scripts.to_local_tree(self.pub(holder, "delayed"), self.delay_of(holder), rev_hash,
+                                     self.pub(cp_side, "revocation"))
+
+    def htlc_tx_fee(self, holder, h, rev_hash):
+        hp = self.me if holder == "local" else self.them
+        offered = h["offerer"] == hp
+        htree = self.htlc_tree(holder, h, rev_hash)
+        leaf = htree.leaves["timeout" if offered else "success"]
+        tx = CTransaction()
+        tx.vin = [CTxIn(COutPoint(0, 0), nSequence=0)]
+        tx.vout = [CTxOut(0, self.delayed_tree(holder, rev_hash).scriptPubKey)]
+        stack = [dummy_sig(leaf), dummy_sig(leaf)] + ([] if offered else [bytes(32)])
+        return self.d["feerate"] * vsize_with(tx, [(stack, leaf)])
+
+    def commitment(self, holder, n, snap, rev_hash):
+        """The commitment transaction of `holder` ("local" or "remote") number n, and
+        what each of its outputs is, in output order."""
+        hp = self.me if holder == "local" else self.them
+        cp = other(hp)
+        cp_side = "remote" if holder == "local" else "local"
+        outs = []
+        for h in snap["htlcs"]:
+            amount = h["amount_msat"] // 1000
+            if amount - self.htlc_tx_fee(holder, h, rev_hash) < self.d["dust_limit"]:
+                continue  # trimmed: its amount goes to fees
+            outs.append({"kind": "htlc", "htlc": h, "amount": amount, "cltv": h["cltv_expiry"],
+                         "tree": self.htlc_tree(holder, h, rev_hash)})
+        local_tree = self.delayed_tree(holder, rev_hash)
+        remote_tree = scripts.to_remote_tree(self.pub(cp_side, "payment"), self.pub(cp_side, "payment_ecc"))
+
+        tx = CTransaction()
+        tx.version = 2
+        obscured = n ^ self.obscure()
+        tx.vin = [CTxIn(self.funding_outpoint(), nSequence=(0x80 << 24) | ((obscured >> 24) & 0xffffff))]
+        tx.nLockTime = (0x20 << 24) | (obscured & 0xffffff)
+        # The fee is set by the weight with both balance outputs and every untrimmed HTLC.
+        tx.vout = [CTxOut(0, o["tree"].scriptPubKey) for o in outs] + \
+                  [CTxOut(0, local_tree.scriptPubKey), CTxOut(0, remote_tree.scriptPubKey)]
+        leaf = self.funding_info().leaves["pqc"]
+        fee = self.d["feerate"] * vsize_with(tx, [([dummy_sig(leaf), dummy_sig(leaf)], leaf)])
+
+        bal = {p: snap["bal"][p] // 1000 for p in ("opener", "accepter")}
+        if bal["opener"] < fee:
+            raise ValueError(f"opener cannot pay the commitment fee of {fee} sat")
+        bal["opener"] -= fee
+        if bal[hp] >= self.d["dust_limit"]:
+            outs.append({"kind": "to_local", "amount": bal[hp], "tree": local_tree})
+        if bal[cp] >= self.d["dust_limit"]:
+            outs.append({"kind": "to_remote", "amount": bal[cp], "tree": remote_tree})
+        outs.sort(key=bip69_key)
+        tx.vout = [CTxOut(o["amount"], o["tree"].scriptPubKey) for o in outs]
+        return tx, outs
+
+    def commitment_sighash(self, tx):
+        return sighash(tx, [self.funding_txout()], 0, self.funding_info().leaves["pqc"])
+
+    def htlc_txs(self, holder, commit_tx, outs, rev_hash):
+        """HTLC-timeout and HTLC-success transactions of a commitment, by HTLC id."""
+        hp = self.me if holder == "local" else self.them
+        res = {}
+        for i, o in enumerate(outs):
+            if o["kind"] != "htlc":
+                continue
+            h = o["htlc"]
+            offered = h["offerer"] == hp
+            tx = CTransaction()
+            tx.version = 2
+            tx.vin = [CTxIn(COutPoint(commit_tx.txid_int, i), nSequence=0)]
+            fee = self.htlc_tx_fee(holder, h, rev_hash)
+            tx.vout = [CTxOut(o["amount"] - fee, self.delayed_tree(holder, rev_hash).scriptPubKey)]
+            tx.nLockTime = h["cltv_expiry"] if offered else 0
+            leaf = o["tree"].leaves["timeout" if offered else "success"]
+            res[h["id"]] = {"tx": tx, "vout": i, "leaf": leaf, "offered": offered,
+                            "spent": commit_tx.vout[i], "htlc": h}
+        return res
+
+    def htlc_sighash(self, htx):
+        return sighash(htx["tx"], [htx["spent"]], 0, htx["leaf"])
+
+    def sign_remote_commitment(self, n, snap, rev_hash):
+        """Our signatures for the counterparty's commitment n: one of the funding
+        input, one of each HTLC transaction."""
+        tx, outs = self.commitment("remote", n, snap, rev_hash)
+        sig = self.keys.shrincs["funding"].sign(self.commitment_sighash(tx)) + bytes([SIGHASH_ALL])
+        htlc_sigs = {}
+        for hid, htx in sorted(self.htlc_txs("remote", tx, outs, rev_hash).items()):
+            htlc_sigs[str(hid)] = (self.keys.shrincs["htlc"].sign(self.htlc_sighash(htx)) + bytes([SIGHASH_ALL])).hex()
+        return tx, sig, htlc_sigs
+
+    def verify_local_commitment(self, n, snap, sig, htlc_sigs):
+        rev_hash = self.keys.revocation_hash(n)
+        tx, outs = self.commitment("local", n, snap, rev_hash)
+        if not verify_pqc(self.pub("remote", "funding"), self.commitment_sighash(tx), sig):
+            raise ValueError(f"bad signature for our commitment {n}")
+        htxs = self.htlc_txs("local", tx, outs, rev_hash)
+        if set(map(int, htlc_sigs)) != set(htxs):
+            raise ValueError("HTLC signatures do not match the HTLC outputs")
+        for hid, htx in htxs.items():
+            if not verify_pqc(self.pub("remote", "htlc"), self.htlc_sighash(htx), bytes.fromhex(htlc_sigs[str(hid)])):
+                raise ValueError(f"bad signature for the HTLC transaction of HTLC {hid}")
+        return tx
+
+    def signed_local_commitment(self, lc):
+        """Our commitment from a stored local_commit, with both signatures. Signs it:
+        a SHRINCS signature, so call only to broadcast."""
+        rev_hash = self.keys.revocation_hash(lc["n"])
+        tx, outs = self.commitment("local", lc["n"], lc["snap"], rev_hash)
+        local_sig = self.keys.shrincs["funding"].sign(self.commitment_sighash(tx)) + bytes([SIGHASH_ALL])
+        set_witness(tx, 0, self.funding_witness(local_sig, bytes.fromhex(lc["sig"])), self.funding_info().leaves["pqc"])
+        return tx, outs
+
+    def signed_htlc_tx(self, lc, htx, preimage=None):
+        """Our HTLC transaction with the counterparty's stored signature and ours."""
+        remote_sig = bytes.fromhex(lc["htlc_sigs"][str(htx["htlc"]["id"])])
+        local_sig = self.keys.shrincs["htlc"].sign(self.htlc_sighash(htx)) + bytes([SIGHASH_ALL])
+        # timeout: <holder> CHECKSIGVERIFY <remote> CHECKSIG; success: ... preimage on top.
+        stack = [remote_sig, local_sig] + ([] if htx["offered"] else [preimage])
+        tx = CTransaction(htx["tx"])
+        set_witness(tx, 0, stack, htx["leaf"])
+        return tx
+
+    # ---- cooperative close ----
+    def closing_tx(self, fee):
+        snap = self.d["snap"]
+        assert not snap["htlcs"]
+        outs = []
+        for party in ("opener", "accepter"):
+            amount = snap["bal"][party] // 1000 - (fee if party == "opener" else 0)
+            if amount >= self.d["dust_limit"]:
+                spk = bytes.fromhex(self.d["shutdown"][party])
+                outs.append({"amount": amount, "spk": spk})
+        outs.sort(key=bip69_key)
+        tx = CTransaction()
+        tx.version = 2
+        tx.vin = [CTxIn(self.funding_outpoint(), nSequence=SEQUENCE_RBF)]
+        tx.vout = [CTxOut(o["amount"], o["spk"]) for o in outs]
+        return tx
+
+    def closing_fee(self, leaf_name):
+        leaf = self.funding_info().leaves[leaf_name]
+        tx = self.closing_tx(0)
+        return self.d["feerate"] * vsize_with(tx, [([dummy_sig(leaf), dummy_sig(leaf)], leaf)])
+
+    def closing_sign(self, tx, leaf_name):
+        leaf = self.funding_info().leaves[leaf_name]
+        m = sighash(tx, [self.funding_txout()], 0, leaf)
+        if leaf_name == "pqc":
+            return self.keys.shrincs["funding"].sign(m) + bytes([SIGHASH_ALL])
+        return self.keys.p521["funding_ecc"].sign(m) + bytes([SIGHASH_ALL])
+
+    def closing_verify(self, tx, leaf_name, sig):
+        leaf = self.funding_info().leaves[leaf_name]
+        m = sighash(tx, [self.funding_txout()], 0, leaf)
+        if leaf_name == "pqc":
+            return verify_pqc(self.pub("remote", "funding"), m, sig)
+        return verify_ecc(self.pub("remote", "funding_ecc"), m, sig)
+
+
+def build_sweep(inputs, dest_spk, feerate):
+    """A transaction spending P2MR outputs to dest_spk.
+
+    Each input is a dict: txid (hex), vout, txout (CTxOut), leaf, sequence,
+    signer (sighash -> signature as pushed), top (elements pushed above the
+    signature, such as a preimage), and optionally cltv."""
+    tx = CTransaction()
+    tx.version = 2
+    tx.vin = [CTxIn(COutPoint(int(i["txid"], 16), i["vout"]), nSequence=i["sequence"]) for i in inputs]
+    tx.nLockTime = max([i.get("cltv", 0) for i in inputs])
+    total = sum(i["txout"].nValue for i in inputs)
+    tx.vout = [CTxOut(0, dest_spk)]
+    fee = feerate * vsize_with(tx, [([dummy_sig(i["leaf"])] + i["top"], i["leaf"]) for i in inputs])
+    if total - fee < DUST_LIMIT:
+        raise ValueError(f"sweep of {total} sat cannot pay its fee of {fee} sat")
+    tx.vout[0].nValue = total - fee
+    spent = [i["txout"] for i in inputs]
+    for n, i in enumerate(inputs):
+        sig = i["signer"](sighash(tx, spent, n, i["leaf"]))
+        set_witness(tx, n, [sig] + i["top"], i["leaf"])
+    return tx
+

@@ -1,0 +1,143 @@
+"""Channel keys: SHRINCS keys with a durable signing counter, and P-521 keys.
+
+SHRINCS is stateful. Signing two different messages with the same key and counter
+lets anyone who sees both signatures forge. Every signature here first writes the
+next counter to disk (fsync, then rename), then signs with the old one. A crash
+between the two burns a counter and never reuses one. The state file also logs
+the SHA-256 of every message signed, by counter, so reuse can be audited."""
+import hashlib
+import json
+import os
+import threading
+
+from .fw import KEY_TYPE_SHRINCS, p521, shrincs
+
+# Balanced FXMSS tree of depth 8: 256 stateful signatures, each 660 bytes.
+STRUCTURE = bytes([1, 8])
+CAPACITY = 256
+SHRINCS_SIG_SIZE = 660
+# A signature as pushed in a PQC leaf: the SHRINCS signature and the hash type byte.
+PQC_SIG_SIZE = SHRINCS_SIG_SIZE + 1
+# A P-521 signature with an explicit hash type, in the ECC leaf version.
+ECC_SIG_SIZE = 133
+
+SHRINCS_ROLES = ("funding", "htlc", "delayed", "payment", "revocation")
+P521_ROLES = ("funding_ecc", "payment_ecc")
+
+
+class StateExhausted(Exception):
+    pass
+
+
+def _atomic_write(path, data):
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+    dirfd = os.open(os.path.dirname(path) or ".", os.O_RDONLY)
+    try:
+        os.fsync(dirfd)
+    finally:
+        os.close(dirfd)
+
+
+class ShrincsSigner:
+    """A SHRINCS key whose counter is persisted before each signature."""
+
+    def __init__(self, path, seed48):
+        self.path = path
+        self.lock = threading.Lock()
+        if os.path.exists(path):
+            with open(path) as f:
+                st = json.load(f)
+            self.seckey = bytes.fromhex(st["seckey"])
+            self.pubkey = bytes.fromhex(st["pubkey"])
+            self.next = st["next"]
+            self.log = st["log"]
+        else:
+            result = shrincs.shrincs_keygen(seed48, STRUCTURE)
+            assert isinstance(result, tuple), result
+            self.seckey, self.pubkey = result
+            self.next = 0
+            self.log = []
+            self._persist()
+
+    def _persist(self):
+        _atomic_write(self.path, json.dumps({
+            "seckey": self.seckey.hex(),
+            "pubkey": self.pubkey.hex(),
+            "structure": STRUCTURE.hex(),
+            "next": self.next,
+            "log": self.log,
+        }, indent=1))
+
+    @property
+    def pqc_pubkey(self):
+        """The key as it appears in a script of the PQC leaf version (type 0x01, 49 bytes)."""
+        return bytes([KEY_TYPE_SHRINCS]) + self.pubkey
+
+    def sign(self, msg):
+        """A stateful SHRINCS signature of msg (no hash type byte)."""
+        with self.lock:
+            ctr = self.next
+            if ctr >= CAPACITY:
+                raise StateExhausted(f"{self.path}: all {CAPACITY} stateful signatures used")
+            self.next = ctr + 1
+            self.log.append([ctr, hashlib.sha256(msg).hexdigest()])
+            self._persist()
+        sig = shrincs.shrincs_sign(msg, b"", self.seckey, ctr, None)
+        assert isinstance(sig, bytes), sig
+        assert len(sig) == SHRINCS_SIG_SIZE, len(sig)
+        return sig
+
+
+def verify_pqc(pqc_pubkey, msg, sig_with_ht):
+    """Check a signature, as pushed, for a 49-byte SHRINCS key of the PQC leaf version."""
+    if len(pqc_pubkey) != 49 or pqc_pubkey[0] != KEY_TYPE_SHRINCS or len(sig_with_ht) < 2:
+        return False
+    return shrincs.shrincs_verify(msg, sig_with_ht[:-1], b"", pqc_pubkey[1:])
+
+
+class P521Key:
+    def __init__(self, seed):
+        self.seckey, self.pubkey = p521.generate_key(seed)
+
+    def sign(self, msg):
+        return p521.sign_schnorr(self.seckey, msg)
+
+
+def verify_ecc(pubkey, msg, sig_with_ht):
+    if len(sig_with_ht) != ECC_SIG_SIZE:
+        return False
+    return p521.verify_schnorr(pubkey, sig_with_ht[:-1], msg)
+
+
+class ChannelKeys:
+    """The keys of one side of one channel, derived from the node seed and a channel index."""
+
+    def __init__(self, node_seed, keydir, index):
+        os.makedirs(keydir, exist_ok=True)
+        self.index = index
+        self.shrincs = {}
+        for role in SHRINCS_ROLES:
+            seed = hashlib.sha384(node_seed + b"pqln/shrincs/" + role.encode() + index.to_bytes(4, "big")).digest()
+            self.shrincs[role] = ShrincsSigner(os.path.join(keydir, f"{index}-{role}.json"), seed)
+        self.p521 = {}
+        for role in P521_ROLES:
+            seed = hashlib.sha256(node_seed + b"pqln/p521/" + role.encode() + index.to_bytes(4, "big")).digest()
+            self.p521[role] = P521Key(seed)
+        self.percommit_seed = hashlib.sha256(node_seed + b"pqln/percommit/" + index.to_bytes(4, "big")).digest()
+
+    def per_commitment_secret(self, n):
+        import hmac
+        return hmac.new(self.percommit_seed, n.to_bytes(8, "big"), hashlib.sha256).digest()
+
+    def revocation_hash(self, n):
+        return hashlib.sha256(self.per_commitment_secret(n)).digest()
+
+    def public(self):
+        pub = {role: s.pqc_pubkey.hex() for role, s in self.shrincs.items()}
+        pub.update({role: k.pubkey.hex() for role, k in self.p521.items()})
+        return pub

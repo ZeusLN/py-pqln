@@ -1,0 +1,108 @@
+# py-pqln
+
+A prototype Lightning channel whose funding output, commitments, HTLCs and revocations are
+signed with SHRINCS, the stateful hash-based signature scheme, over Pay-to-Merkle-Root (P2MR,
+witness v2) outputs. It runs on SHRINCSnet (https://shrincsnet.com), the signet of the
+P2MR + SHRINCS + P-521 soft fork proposal of 2026-12-08, and on a local regtest with P2MR active.
+
+This is a Poon-Dryja channel with BOLT 2 style messages and BOLT 3 style transactions, changed
+where SHRINCS and P2MR require it. It does not interoperate with any BOLT implementation.
+
+## Requirements
+
+- The `26-12-08-p2mr-shrincs-p521` branch of https://github.com/shrincsnet/bitcoin-dev, built
+  with the wallet. pqln imports the SHRINCS, P-521 and P2MR code of its functional test
+  framework. Set `PQLN_BITCOIN_DEV` to the checkout (default `~/Repos/shrincsnet/bitcoin-dev`).
+- Python 3.11 or later. No other dependencies.
+
+## Test
+
+    python3 tests/e2e_regtest.py
+
+Starts a P2MR regtest bitcoind and two nodes, and runs four channels: a cooperative close through
+the SHRINCS leaf; a force close with both sweeps; a revoked commitment and its penalty; and a held
+HTLC that goes on chain through an HTLC-success transaction. About 90 seconds.
+
+## Run
+
+    python3 -m pqln.node --datadir ln/alice --network signet --bitcoin-datadir <bitcoind datadir> \
+        --rpcport 38432 --wallet alice --peer-port 39735 --control-port 39736 --feerate 3
+    python3 -m pqln.cli --control 39736 connect 127.0.0.1 39745
+    python3 -m pqln.cli --control 39736 open <peer node_id> 10000000
+    python3 -m pqln.cli --control 39746 invoice 100000000        # msat
+    python3 -m pqln.cli --control 39736 pay <invoice> [channel_id]
+    python3 -m pqln.cli --control 39736 close <channel_id> pqc  # or forceclose
+
+## Design
+
+### Outputs
+
+A P2MR tree of one leaf can be spent without running its script, so every output here has two
+leaves or more (`scripts.tree()` asserts it). Keys in PQC leaves (version `0xc2`) are 49-byte
+SHRINCS keys; keys in ECC leaves (`0xc4`) are 66-byte P-521 keys.
+
+| Output | Leaves |
+|---|---|
+| funding | PQC: `<A> CHECKSIGVERIFY <B> CHECKSIG`; ECC: the same with P-521 keys |
+| to_local | `<delay> CSV DROP <delayed> CHECKSIG`; `SHA256 <revocation hash> EQUALVERIFY <their revocation key> CHECKSIG` |
+| to_remote | PQC: `<payment> CHECKSIG`; ECC: `<payment P-521> CHECKSIG` |
+| offered HTLC | success: `SIZE 32 EQUALVERIFY SHA256 <hash> EQUALVERIFY <their htlc> CHECKSIG`; timeout: 2-of-2 htlc keys (HTLC-timeout tx); revocation leaf |
+| received HTLC | success: preimage and 2-of-2 htlc keys (HTLC-success tx); timeout: `<cltv> CLTV DROP <their htlc> CHECKSIG`; revocation leaf |
+| HTLC tx output | as to_local |
+
+Commitments and HTLC transactions are signed only through PQC leaves, so a unilateral exit stays
+valid after the Tripwire disables the ECC leaf version. The ECC leaves give a cheaper cooperative
+close and to_remote sweep while P-521 is allowed. They make those paths as strong as P-521, which
+is the trade the proposal makes for every output.
+
+### Revocation
+
+BOLT 3 derives a revocation key per commitment by tweaking EC keys. SHRINCS keys cannot be
+tweaked. Each revocable output instead has a leaf that needs the preimage of the holder's
+revocation hash for that commitment, SHA-256 of its per-commitment secret, and a signature of
+the counterparty's static revocation key. `open_channel`, `accept_channel` and `channel_ready`
+carry revocation hashes where BOLT 2 carries per-commitment points; `revoke_and_ack` reveals the
+secret and the next hash. Per-commitment secrets are HMAC-SHA256 of a channel seed and the
+commitment number. BOLT 3's shachain would let the receiver store O(log n) of them; this keeps
+all of them.
+
+### SHRINCS state
+
+Each side has five SHRINCS keys per channel (funding, htlc, delayed, payment, revocation), each a
+balanced depth-8 tree: 256 stateful signatures of 660 bytes. `ShrincsSigner.sign` writes the next
+counter to disk (fsync, rename) before signing, and logs the SHA-256 of every message by counter.
+It refuses to sign once the 256 are used; the stateless fallback (5777 bytes) is not used,
+because fees are sized for 660-byte signatures. One channel update uses one funding signature
+per side, plus one htlc signature per HTLC.
+
+Lightning already needs the property SHRINCS asks for: a signer must persist channel state
+monotonically and never sign two versions of one state. The counter fits that persistence.
+
+### Fees
+
+Commitment and HTLC transaction fees are fixed when they are signed, so their weight is computed
+with 661-byte placeholders for every signature. There are no anchors. With variable-size
+signatures, zero-fee commitments with a P2A anchor and TRUC would let the fee follow the actual
+weight; that is the next step for fees.
+
+### Sizes on chain (2 sat/vB regtest run)
+
+| Transaction | vsize |
+|---|---|
+| commitment, two balance outputs | 504 vB |
+| cooperative close, SHRINCS leaf | 504 vB |
+| HTLC-success | 479 vB |
+| penalty, two inputs | 528 vB |
+
+## Not done
+
+- No `channel_reestablish`: a node that restarts during an update round loses the channel.
+- Updates are serialized; proposals that cross fail the round.
+- The transport is JSON over plain TCP. BOLT 8 uses secp256k1 ECDH; a post-quantum transport
+  would need a KEM such as ML-KEM.
+- No gossip, routing, BOLT 11 invoices or multi-hop payments. Invoices are
+  `pqln:<node_id>:<msat>:<payment_hash>`.
+- No `update_fee`, no HTLC-timeout on chain in the tests (the code path exists), no dust
+  exposure limits, no reserve.
+- The SHRINCS and P-521 code is the unreviewed reference code of the test framework. Do not use
+  any of this with real funds.

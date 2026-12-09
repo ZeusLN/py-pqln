@@ -1,0 +1,41 @@
+"""Imports from the functional test framework of the SHRINCSnet node (shrincsnet/bitcoin-dev).
+
+The framework has the only P2MR signers that exist: SHRINCS and P-521 reference
+code, P2MR tree construction and the P2MR signature message. Set PQLN_BITCOIN_DEV
+to the checkout of the 26-12-08-p2mr-shrincs-p521 branch."""
+import os
+import sys
+
+BITCOIN_DEV = os.environ.get("PQLN_BITCOIN_DEV", os.path.expanduser("~/Repos/shrincsnet/bitcoin-dev"))
+sys.path.insert(0, os.path.join(BITCOIN_DEV, "test", "functional"))
+
+from test_framework.crypto import p521, shrincs  # noqa: E402,F401
+from test_framework.messages import (  # noqa: E402,F401
+    COutPoint,
+    CTransaction,
+    CTxIn,
+    CTxInWitness,
+    CTxOut,
+    sha256,
+    tx_from_hex,
+)
+from test_framework.p2mr import (  # noqa: E402,F401
+    KEY_TYPE_SHRINCS,
+    LEAF_VERSION_ECC,
+    LEAF_VERSION_PQC,
+    p2mr_construct,
+    p2mr_control_block,
+    p2mr_sighash,
+)
+from test_framework.script import (  # noqa: E402,F401
+    CScript,
+    OP_CHECKLOCKTIMEVERIFY,
+    OP_CHECKSEQUENCEVERIFY,
+    OP_CHECKSIG,
+    OP_CHECKSIGVERIFY,
+    OP_DROP,
+    OP_EQUALVERIFY,
+    OP_SHA256,
+    OP_SIZE,
+    SIGHASH_ALL,
+)
