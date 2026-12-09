@@ -106,3 +106,7 @@ weight; that is the next step for fees.
   exposure limits, no reserve.
 - The SHRINCS and P-521 code is the unreviewed reference code of the test framework. Do not use
   any of this with real funds.
+
+## License
+
+MIT. See LICENSE.
