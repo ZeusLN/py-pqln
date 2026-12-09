@@ -46,6 +46,7 @@ Transactions from 2026-12-09, viewable at https://mempool.shrincsnet.com/tx/<txi
 | What | txid |
 |---|---|
 | First channel, 0.1 sBTC, funding (height 575, still open; its input is P2TR, signed with secp256k1) | `fb325064f3e83110c00b2f59cd1e3d93effab359c0ae68ad37d0fef448b89998` |
+| Fully post-quantum channel, 0.1 sBTC, funded from a P2MR coin with a SHRINCS signature (height 604, still open) | `34ac316985f2bac4bf160e0b2d741fdf0641e85b5b238d39ae637aa855ef40a3` |
 | Force close: commitment 0 (height 592) | `68a9ec6ba7b7319fbdb321fa85b254e8cfd8b7093d9e9c802d93def58cbe24eb` |
 | Force close: to_local swept through the CSV leaf, nSequence 6 (283 vB) | `b6c0e4c97cca16b90c979d38e60fbee76a06e176dc22c5441b2180eef74fe43e` |
 | Breach channel: funding | `107126bc467e60fcef7aaf9c54d7ae890152a8bf9c533eea3b37de5da729b083` |
