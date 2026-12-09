@@ -52,6 +52,9 @@ Transactions from 2026-12-09, viewable at https://mempool.shrincsnet.com/tx/<txi
 | Breach channel: funding | `107126bc467e60fcef7aaf9c54d7ae890152a8bf9c533eea3b37de5da729b083` |
 | Breach: revoked commitment 2 broadcast by the counterparty (height 592) | `c2ec60f4edcf7811a73789131f974397cc3dab3b6bccdbb4876fe44646202c9c` |
 | Breach: penalty through the revocation leaf, 1,996,904 of 2,000,000 sat (height 592, 528 vB) | `44496e695b0c0c5cd9a78a4df8ac4866fd2896a966fb087230ea8a963470bb95` |
+| P2MR-funded breach channel: funding from a P2MR coin with a SHRINCS signature (height 607) | `22b372b425bc079e64ff1767bfa802b80d21af13ab1dc55c6ba2d38ceb6c2ad5` |
+| P2MR-funded breach: revoked commitment 2 broadcast by the counterparty (height 608) | `b757233739310733b2030d824a6feed70085d352080755e4bbfc8a24f835042c` |
+| P2MR-funded breach: penalty to the P2MR wallet, 1,996,904 of 2,000,000 sat (height 608, 528 vB) | `196a9ad418507bd0e5c6cfa427e017787682e06a14ba266301a85430bd3ac163` |
 
 ## Design
 
