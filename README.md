@@ -23,6 +23,12 @@ Starts a P2MR regtest bitcoind and two nodes, and runs four channels: a cooperat
 the SHRINCS leaf; a force close with both sweeps; a revoked commitment and its penalty; and a held
 HTLC that goes on chain through an HTLC-success transaction. About 90 seconds.
 
+    python3 tests/e2e_regtest.py --pq-wallet
+
+The same four channels funded from the opener's P2MR address, with closes and sweeps paying to
+P2MR. It checks that every transaction it makes spends only P2MR outputs through PQC leaves with
+SHRINCS signatures.
+
 ## Run
 
     python3 -m pqln.node --datadir ln/alice --network signet --bitcoin-datadir <bitcoind datadir> \
@@ -74,21 +80,20 @@ is the trade the proposal makes for every output.
 |---|---|
 | Funding 2-of-2 spent by commitments and HTLC transactions; to_local delay and revocation leaves; HTLC leaves; PQC sweep leaves | SHRINCS alone, key type `0x01`: 661 bytes per signature with the hash type |
 | Funding ECC leaf (cooperative close), to_remote ECC leaf | P-521 alone, 66-byte keys, 133 bytes per signature with the hash type. None of the SHRINCSnet transactions below used these leaves. |
-| Funding transaction inputs | Whatever the funding wallet holds. Here, Bitcoin Core's wallet: P2TR, a 64-byte secp256k1 Schnorr signature |
+| Funding transaction inputs | With `--pq-wallet`: the node's P2MR address, SHRINCS through its PQC leaf. Without it: Bitcoin Core's wallet (P2TR, a 64-byte secp256k1 Schnorr signature) |
 
 The hybrid key types (`0x03` SHRINCS + P-521, `0x07` SHRINCS + P-521 + secp256k1) are not used.
-With them, forging a channel signature would take breaking every scheme in the key, not only
-SHRINCS, which is a draft without a finished security proof. With depth-8 trees their signatures
-are 793 and 857 bytes against 661. That adds 20 to 30% to the weight of each spend and lowers the
-HTLC limit (see Fees) to about 38 or 35 per direction.
+[docs/hybrid-keys.md](docs/hybrid-keys.md) compares them with SHRINCS alone: signature sizes,
+what they protect against, what they cost, and what switching would change.
 
-**The channel open is not post-quantum.** The funding transaction spends coins from Bitcoin
-Core's wallet, which can pay to a P2MR address but cannot sign for one. On SHRINCSnet that was a
-P2TR coin from the faucet, signed with secp256k1. The SHRINCS part of opening is off chain:
-before the funding transaction is broadcast, each side signs the other's commitment 0 with
-SHRINCS, so the funds can always leave through the SHRINCS leaf. From the funding output on,
-every spend is SHRINCS. Funding from a P2MR coin, with pqln signing the funding input itself,
-would remove the last secp256k1 signature; it is not done yet.
+**Funding.** Bitcoin Core's wallet can pay to a P2MR address but cannot sign for one. Without
+`--pq-wallet`, the funding transaction spends Core wallet coins, so the open carries a secp256k1
+signature; the first SHRINCSnet channel below was funded that way, from a P2TR faucet coin. With
+`--pq-wallet`, the node funds channels from its own P2MR address (`pqln.cli pqaddress` shows it),
+a tree of a SHRINCS leaf and a P-521 leaf, and signs the funding inputs through the SHRINCS leaf.
+Cooperative closes and sweeps then pay back to that address, so a channel's whole life has no
+secp256k1 signature. In both modes the SHRINCS part of opening is off chain first: each side signs
+the other's commitment 0 before the funding transaction is broadcast.
 
 ### Revocation
 
@@ -136,8 +141,8 @@ JSON lines without the BOLT limit.
 
 ## Not done
 
-- Funding comes from Bitcoin Core's wallet, so the funding transaction's inputs are not
-  post-quantum (see Signature schemes).
+- The P2MR wallet (`--pq-wallet`) has one address and sees only confirmed coins; it has no
+  send command of its own.
 - No `channel_reestablish`: a node that restarts during an update round loses the channel.
 - Updates are serialized; proposals that cross fail the round.
 - The transport is JSON over plain TCP. BOLT 8 uses secp256k1 ECDH; a post-quantum transport

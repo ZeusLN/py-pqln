@@ -20,7 +20,9 @@ from . import channel as chanmod
 from .chain import BitcoinRPC, RPCError
 from .channel import DUST_LIMIT, Channel, build_sweep, other
 from .fw import SIGHASH_ALL, tx_from_hex
+from .fw import CTxOut
 from .keys import ChannelKeys, _atomic_write
+from .wallet import PqWallet
 
 log = logging.getLogger("pqln")
 
@@ -202,11 +204,20 @@ class ChannelRuntime:
 
         spk = bytes(self.ch.funding_info().scriptPubKey)
         address = self.rpc.decodescript(spk.hex())["address"]
-        raw = self.rpc.createrawtransaction([], [{address: f"{funding_sat / 1e8:.8f}"}])
-        unsigned = self.rpc.fundrawtransaction(raw, {"fee_rate": d["feerate"], "lockUnspents": True})["hex"]
-        tx = self.rpc.decoderawtransaction(unsigned)
-        vout, = [o["n"] for o in tx["vout"] if o["scriptPubKey"]["hex"] == spk.hex()]
-        d.update(funding_txid=tx["txid"], funding_vout=vout, funding_unsigned=unsigned)
+        pqw = self.node.pq_wallet if self.node.pq_funding else None
+        if pqw:
+            # Funded from the P2MR wallet: the inputs are signed with SHRINCS.
+            ftx, fspent = pqw.fund([CTxOut(funding_sat, spk)], d["feerate"])
+            unsigned = ftx.serialize().hex()
+            d.update(funding_txid=ftx.txid_hex, funding_vout=0, funding_unsigned=unsigned, funding_source="p2mr",
+                     funding_spent=[[o.nValue, bytes(o.scriptPubKey).hex()] for o in fspent])
+            vout = 0
+        else:
+            raw = self.rpc.createrawtransaction([], [{address: f"{funding_sat / 1e8:.8f}"}])
+            unsigned = self.rpc.fundrawtransaction(raw, {"fee_rate": d["feerate"], "lockUnspents": True})["hex"]
+            tx = self.rpc.decoderawtransaction(unsigned)
+            vout, = [o["n"] for o in tx["vout"] if o["scriptPubKey"]["hex"] == spk.hex()]
+            d.update(funding_txid=tx["txid"], funding_vout=vout, funding_unsigned=unsigned, funding_source="core_wallet")
         d["snap"] = {"bal": {"opener": funding_sat * 1000, "accepter": 0}, "htlcs": [], "next_htlc_id": 0}
 
         rtx, sig, _ = self.ch.sign_remote_commitment(0, d["snap"], bytes.fromhex(d["remote_rev_hashes"]["0"]))
@@ -222,10 +233,15 @@ class ChannelRuntime:
         d["state"] = "AWAITING_FUNDING"
         self.save()
 
-        signed = self.rpc.signrawtransactionwithwallet(unsigned)
-        assert signed["complete"], signed
-        assert self.rpc.decoderawtransaction(signed["hex"])["txid"] == d["funding_txid"]
-        self.rpc.sendrawtransaction(signed["hex"])
+        if pqw:
+            stx = await asyncio.to_thread(pqw.sign, ftx, fspent)
+            assert stx.txid_hex == d["funding_txid"]
+            self.broadcast(stx, "funding (P2MR inputs, SHRINCS)")
+        else:
+            signed = self.rpc.signrawtransactionwithwallet(unsigned)
+            assert signed["complete"], signed
+            assert self.rpc.decoderawtransaction(signed["hex"])["txid"] == d["funding_txid"]
+            self.rpc.sendrawtransaction(signed["hex"])
         log.info("funding %s:%d broadcast", d["funding_txid"], vout)
         return {"channel_id": d["channel_id"], "funding_txid": d["funding_txid"], "funding_vout": vout,
                 "funding_address": address}
@@ -413,6 +429,8 @@ class ChannelRuntime:
 
     # ---------------------------------------------------------------- closing
     def wallet_spk(self):
+        if self.node.pq_funding:
+            return self.node.pq_wallet.spk.hex()
         addr = self.rpc.getnewaddress("", "bech32m")
         return self.rpc.getaddressinfo(addr)["scriptPubKey"]
 
@@ -670,6 +688,7 @@ class ChannelRuntime:
             "local_commit_txid": d.get("local_commit", {}).get("txid"),
             "closing_txid": d.get("closing_txid"), "spending_txid": d.get("spending_txid"),
             "close_kind": d.get("close_kind"), "penalty_txid": d.get("penalty_txid"),
+            "funding_source": d.get("funding_source"),
             "jobs": d.get("jobs", []), "broadcasts": d.get("broadcasts", []),
             "shrincs_counters": {r: s.next for r, s in self.keys.shrincs.items()} if self.keys else None,
         }
@@ -693,6 +712,8 @@ class Node:
         self.delay = args.delay
         self.min_depth = args.min_depth
         self.poll = args.poll
+        self.pq_funding = args.pq_wallet
+        self.pq_wallet = PqWallet(self.seed, os.path.join(self.datadir, "keys"), self.rpc)
         self.peers = {}
         self.channels = {}
         self.payments = {}
@@ -754,6 +775,9 @@ class Node:
             self.channels[cid] = rt
             asyncio.get_running_loop().create_task(rt.worker())
             return await rt.command("open", int(funding_sat))
+        if method == "pqaddress":
+            return {"address": self.pq_wallet.address(), "balance_sat": self.pq_wallet.balance(),
+                    "funding_from_it": self.pq_funding, "shrincs_counter": self.pq_wallet.shrincs.next}
         if method == "listchannels":
             return [rt.summary() for rt in self.channels.values()]
         if method == "invoice":
@@ -884,6 +908,8 @@ def main():
     p.add_argument("--delay", type=int, default=6, help="to_self_delay we ask of the peer")
     p.add_argument("--min-depth", type=int, default=1)
     p.add_argument("--poll", type=float, default=1.0)
+    p.add_argument("--pq-wallet", action="store_true",
+                   help="fund channels from the node's P2MR address and close and sweep to it, so no secp256k1 signature is used")
     args = p.parse_args()
     os.makedirs(args.datadir, exist_ok=True)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",

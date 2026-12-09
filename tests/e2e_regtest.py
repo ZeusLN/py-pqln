@@ -8,7 +8,11 @@
 4. Open, add an HTLC the payee holds, the payee force closes: its HTLC-success
    transaction (pre-signed by the payer) and the sweep of its output.
 
-Usage: tests/e2e_regtest.py [--keep]   (bitcoind from $PQLN_BITCOIN_DEV/build/bin)"""
+With --pq-wallet, the nodes fund channels from their P2MR address and close and
+sweep to it, and the test checks that no transaction it makes carries a
+secp256k1 signature.
+
+Usage: tests/e2e_regtest.py [--keep] [--pq-wallet]   (bitcoind from $PQLN_BITCOIN_DEV/build/bin)"""
 import json
 import os
 import shutil
@@ -44,6 +48,7 @@ def wait_for(pred, what, timeout=180, mine=None):
 
 def main():
     keep = "--keep" in sys.argv
+    pq = "--pq-wallet" in sys.argv
     tmp = tempfile.mkdtemp(prefix="pqln-e2e-")
     print(f"datadir {tmp}")
     bdir = os.path.join(tmp, "bitcoind")
@@ -77,13 +82,21 @@ def main():
             procs.append(subprocess.Popen(
                 [sys.executable, "-m", "pqln.node", "--datadir", ndir, "--network", "regtest",
                  "--bitcoin-datadir", bdir, "--rpcport", str(RPCPORT), "--wallet", name,
-                 "--peer-port", str(pport), "--control-port", str(cport), "--delay", str(DELAY), "--poll", "0.5"],
+                 "--peer-port", str(pport), "--control-port", str(cport), "--delay", str(DELAY), "--poll", "0.5"] + (["--pq-wallet"] if pq else []),
                 cwd=ROOT, stdout=log, stderr=subprocess.STDOUT))
             ctl[name] = cport
         A = lambda m, *p: call(ctl["alice"], m, *p)  # noqa: E731
         B = lambda m, *p: call(ctl["bob"], m, *p)  # noqa: E731
         wait_for(lambda: _try(lambda: A("getinfo")) and _try(lambda: B("getinfo")), "nodes", 30)
         bob_id = B("getinfo")["node_id"]
+        if pq:
+            paddr = A("pqaddress")["address"]
+            assert paddr.startswith("bcrt1z"), paddr
+            for _ in range(4):
+                miner.sendtoaddress(paddr, 1)
+            mine(1)
+            wait_for(lambda: A("pqaddress")["balance_sat"] == 400_000_000, "P2MR wallet funded")
+            print(f"alice's P2MR wallet {paddr}: {A('pqaddress')['balance_sat']} sat")
         A("connect", "127.0.0.1", NODES["bob"][0])
 
         def chan(ctl_fn, cid):
@@ -94,6 +107,8 @@ def main():
             res = A("open", bob_id, sat)
             cid = res["channel_id"]
             print(f"  open: funding {res['funding_txid']}:{res['funding_vout']} ({time.time() - t:.1f}s)")
+            if pq:
+                check_pq(res["funding_txid"])
             mine(1)
             wait_for(lambda: chan(A, cid)["state"] == "NORMAL" and chan(B, cid)["state"] == "NORMAL", "NORMAL")
             return cid
@@ -107,6 +122,19 @@ def main():
 
         def tx_of(txid):
             return rpc.getrawtransaction(txid, True)
+
+        def check_pq(txid):
+            """Every input of txid spends a P2MR output through a PQC (0xc2) leaf with SHRINCS signatures."""
+            t = tx_of(txid)
+            for i in t["vin"]:
+                prev = tx_of(i["txid"])["vout"][i["vout"]]["scriptPubKey"]
+                assert prev["type"] == "witness_v2_p2mr", (txid, prev["type"])
+                wit = [bytes.fromhex(w) for w in i["txinwitness"]]
+                assert wit[-1][0] & 0xfe == 0xc2, (txid, "not a PQC leaf")
+                assert any(len(w) == 661 for w in wit), (txid, [len(w) for w in wit])
+            if pq:
+                for o in t["vout"]:
+                    assert o["scriptPubKey"]["type"] == "witness_v2_p2mr", (txid, o["scriptPubKey"]["type"])
 
         def confirmed(txid):
             return _try(lambda: tx_of(txid).get("confirmations", 0) > 0)
@@ -127,6 +155,7 @@ def main():
         assert [len(w) // 2 for w in wit[:2]] == [661, 661], [len(w) // 2 for w in wit]
         outs = sorted(round(o["value"] * 1e8) for o in tx_of(res["closing_txid"])["vout"])
         print(f"  closed in {res['closing_txid']} ({res['vsize']} vB), outputs {outs}")
+        check_pq(res["closing_txid"])
         assert outs[0] == 150_000
         wait_for(lambda: chan(A, cid)["state"] == "CLOSED" and chan(B, cid)["state"] == "CLOSED", "CLOSED")
 
@@ -145,6 +174,8 @@ def main():
         mine(1)
         wait_for(lambda: confirmed(bob_sweep) and confirmed(alice_sweep), "sweeps confirmed")
         print(f"  bob swept to_remote {bob_sweep}, alice swept to_local after {DELAY} blocks {alice_sweep}")
+        for t in (fc["txid"], bob_sweep, alice_sweep):
+            check_pq(t)
         assert round(tx_of(bob_sweep)["vout"][0]["value"] * 1e8) > 119_000
 
         # ---- 3: breach
@@ -165,6 +196,7 @@ def main():
         print(f"  alice took {taken} sat in penalty {penalty} ({ptx['vsize']} vB, {len(ptx['vin'])} inputs)")
         assert len(ptx["vin"]) == 2 and taken > 790_000, (len(ptx["vin"]), taken)
         assert chan(A, cid)["close_kind"] == "revoked_remote_commitment"
+        check_pq(penalty)
 
         # ---- 4: HTLC-success transaction on chain
         print("scenario 4: held HTLC, payee force closes, HTLC-success transaction")
@@ -187,6 +219,8 @@ def main():
         mine(1)
         wait_for(lambda: confirmed(out_sweep), "HTLC output sweep confirmed")
         print(f"  bob swept the HTLC output after {DELAY} blocks: {out_sweep}")
+        for t in (htlc_tx, out_sweep):
+            check_pq(t)
         assert round(tx_of(out_sweep)["vout"][0]["value"] * 1e8) > 245_000
         wait_for(lambda: any(j["done"] and j["kind"] == "remote_to_us" for j in chan(A, cid)["jobs"]), "alice to_remote sweep")
 
