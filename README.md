@@ -88,7 +88,7 @@ Full transaction logs, heights, sizes, and explorer links live in [results/](res
 |---|---|---|---|
 | 2026-12-09 | Delving (`0xc2`/`0xc4`) | Open PQ channel (`34ac3169...`), force close + CSV-6 sweep (`283 vB`), PQ breach penalty (`528 vB`) | [results/2026-12-09-delving-p2mr.md](results/2026-12-09-delving-p2mr.md) |
 | 2026-12-12 | HashCover (`0xc0`) | Open PQ channel (`cf70a68b...`), single-leaf coop close (`495 vB`), force close + both sweeps (`274 vB` / `283 vB`), same-block breach penalty (`519 vB`) | [results/2026-12-12-hashcover.md](results/2026-12-12-hashcover.md) |
-| 2026-12-12 | HashCover Hybrid (`0xc0` SHRINCS + secp256k1) | Open hybrid channel (`87c3d55f...`), coop close (`545 vB`), force close + `to_remote` (`299 vB`), same-block breach penalty (`569 vB`) | [results/2026-12-12-hashcover-hybrid.md](results/2026-12-12-hashcover-hybrid.md) |
+| 2026-12-12 | HashCover Hybrid (`0xc0` SHRINCS + secp256k1) | Open hybrid channel (`87c3d55f...`), coop close (`545 vB`), force close + both sweeps (`299 vB` / `308 vB`), same-block breach penalty (`569 vB`) | [results/2026-12-12-hashcover-hybrid.md](results/2026-12-12-hashcover-hybrid.md) |
 
 ## Documentation
 

@@ -33,16 +33,16 @@ Delving `0x07`).
 ## 3. Force Close and Sweeps (0.02 sBTC)
 
 Alice paid Bob 500,000 sat and force-closed with commitment 2. Bob swept `to_remote` through
-its single-leaf `0xc0` hybrid output (`299 vB`). Alice's CSV-6 `to_local` hybrid sweep
-(`308 vB`) becomes spendable at height 2306.
+its single-leaf `0xc0` hybrid output (`299 vB`, height 2302). Once commitment 2 reached 6
+confirmations, Alice automatically swept `to_local` through its CSV-6 `0xc0` hybrid leaf
+(`308 vB`, height 2307) back to her P2MR wallet.
 
 | Step | Height | Size | Witness | Txid |
 |---|---:|---:|---|---|
 | Funding (0.02 sBTC) | 2300 | 342 vB | `0xc0`, `ctrl = 1 B` (`0xc1`), `[660 B, 64 B]` | [`5fc38f6c...5495d1`](https://mempool.shrincsnet.com/tx/5fc38f6c46ba04860ede51ead15a8dbb06afbf04409c78af505115a2665495d1) |
 | Force close: commitment 2 | 2301 | 545 vB | `0xc0`, `ctrl = 1 B` (`0xc1`), `[660 B, 660 B, 64 B, 64 B]` | [`2a9acb75...f1dfc9`](https://mempool.shrincsnet.com/tx/2a9acb75bc586168f1218fb7ccd5221c24638b1cffc34e07feab9ab218f1dfc9) |
-| Bob `to_remote` sweep (499,103 sat) | 2302* | 299 vB | `0xc0`, `ctrl = 1 B` (`0xc1`), `[660 B, 64 B]` | [`dff82ecb...fe47d9b`](https://mempool.shrincsnet.com/tx/dff82ecbde3c061c5ab5ec36dc7d2e2622355ad4a5d402c5ecd0981c5fe47d9b) |
-
-\* Broadcast at tip height 2301; pending confirmation in block 2302.
+| Bob `to_remote` sweep (499,103 sat) | 2302 | 299 vB | `0xc0`, `ctrl = 1 B` (`0xc1`), `[660 B, 64 B]` | [`dff82ecb...fe47d9b`](https://mempool.shrincsnet.com/tx/dff82ecbde3c061c5ab5ec36dc7d2e2622355ad4a5d402c5ecd0981c5fe47d9b) |
+| Alice `to_local` CSV-6 sweep (1,497,441 sat) | 2307 | 308 vB | `0xc0`, `ctrl = 33 B`, `[660 B, 64 B]`, `nSequence = 6` | [`9b586063...0a3b36e`](https://mempool.shrincsnet.com/tx/9b5860637a3fccaafd0721a24cca9b084120cea75f112d88397cdb5290a3b36e) |
 
 ## 4. Breach and Penalty (0.02 sBTC)
 

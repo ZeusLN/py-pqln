@@ -8,7 +8,7 @@ heights, transaction sizes, witness details, and explorer links.
 |---|---|---|---|
 | 2026-12-09 | Delving P2MR (`0xc2` / `0xc4`) | First P2MR channel, fully post-quantum channel (still open), force close + CSV-6 sweep, and P2MR-funded breach + penalty (`528 vB`) | [2026-12-09-delving-p2mr.md](2026-12-09-delving-p2mr.md) |
 | 2026-12-12 | HashCover P2MR (`0xc0` `OP_CHECKSHRINCS*`) | 4 fully post-quantum single-leaf `0xc0` channels: open channel, cooperative close (`495 vB`), force close + both sweeps (`274 vB` / `283 vB`), and breach + 2-input penalty (`519 vB`) | [2026-12-12-hashcover.md](2026-12-12-hashcover.md) |
-| 2026-12-12 | HashCover P2MR Hybrid (`0xc0` SHRINCS + secp256k1) | 4 single-leaf `0xc0` script-hybrid channels (both BIP 340 + SHRINCS on every spend): open channel, coop close (`545 vB`), force close + `to_remote` (`299 vB`), and same-block penalty (`569 vB`) | [2026-12-12-hashcover-hybrid.md](2026-12-12-hashcover-hybrid.md) |
+| 2026-12-12 | HashCover P2MR Hybrid (`0xc0` SHRINCS + secp256k1) | 4 single-leaf `0xc0` script-hybrid channels (both BIP 340 + SHRINCS on every spend): open channel, coop close (`545 vB`), force close + both sweeps (`299 vB` / `308 vB`), and same-block penalty (`569 vB`) | [2026-12-12-hashcover-hybrid.md](2026-12-12-hashcover-hybrid.md) |
 
 ## Reproducing Locally
 
