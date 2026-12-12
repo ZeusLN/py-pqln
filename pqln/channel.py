@@ -43,8 +43,8 @@ from .keys import (
     PQC_HYBRID_07_SIG_SIZE,
     PQC_SIG_SIZE,
     SECP_SIG_SIZE,
-    verify_delving_0x03,
-    verify_delving_0x07,
+    verify_dual_leaf_0x03,
+    verify_dual_leaf_0x07,
     verify_ecc,
     verify_hashcover,
     verify_hashcover_hybrid,
@@ -52,31 +52,41 @@ from .keys import (
 )
 
 PROPOSALS = (
-    "delving",
-    "delving-0x03",
-    "delving-0x07",
+    "dual-leaf",
+    "dual-leaf-0x03",
+    "dual-leaf-0x07",
     "hashcover",
     "hashcover-hybrid",
     "hashcover-musig2",
 )
+_LEGACY_PROPOSALS = {
+    "delving": "dual-leaf",
+    "delving-0x03": "dual-leaf-0x03",
+    "delving-0x07": "dual-leaf-0x07",
+}
 DUST_LIMIT = 546
 SEQUENCE_RBF = 0xfffffffd
 MUSIG2_PUBNONCE_SIZE = 66
 MUSIG2_PSIG_SIZE = 32
 
 
+def normalize_proposal(proposal):
+    return _LEGACY_PROPOSALS.get(proposal, proposal)
+
+
 def other(party):
     return "accepter" if party == "opener" else "opener"
 
 
-def key_version(leaf, proposal="delving"):
+def key_version(leaf, proposal="dual-leaf"):
+    proposal = normalize_proposal(proposal)
     if leaf.version == LEAF_VERSION_TAPSCRIPT:
         return HASHCOVER_KEY_VERSION
     if leaf.version == LEAF_VERSION_PQC:
         return {
-            "delving": KEY_TYPE_SHRINCS,
-            "delving-0x03": KEY_TYPE_HYBRID,
-            "delving-0x07": KEY_TYPE_HYBRID_SECP256K1,
+            "dual-leaf": KEY_TYPE_SHRINCS,
+            "dual-leaf-0x03": KEY_TYPE_HYBRID,
+            "dual-leaf-0x07": KEY_TYPE_HYBRID_SECP256K1,
         }[proposal]
     return 0
 
@@ -85,19 +95,20 @@ def hash_type(leaf):
     return SIGHASH_DEFAULT if leaf.version == LEAF_VERSION_TAPSCRIPT else SIGHASH_ALL
 
 
-def dummy_sig(leaf, proposal="delving"):
+def dummy_sig(leaf, proposal="dual-leaf"):
+    proposal = normalize_proposal(proposal)
     if leaf.version == LEAF_VERSION_TAPSCRIPT:
         return bytes(HASHCOVER_SIG_SIZE)
     if leaf.version == LEAF_VERSION_PQC:
         return bytes({
-            "delving": PQC_SIG_SIZE,
-            "delving-0x03": PQC_HYBRID_03_SIG_SIZE,
-            "delving-0x07": PQC_HYBRID_07_SIG_SIZE,
+            "dual-leaf": PQC_SIG_SIZE,
+            "dual-leaf-0x03": PQC_HYBRID_03_SIG_SIZE,
+            "dual-leaf-0x07": PQC_HYBRID_07_SIG_SIZE,
         }[proposal])
     return bytes(ECC_SIG_SIZE)
 
 
-def dummy_sig_stack(leaf, count=1, proposal="delving"):
+def dummy_sig_stack(leaf, count=1, proposal="dual-leaf"):
     """Placeholder witness signature stack for fee estimation (1-of-1 or 2-of-2)."""
     if proposal == "hashcover-hybrid":
         return [bytes(HASHCOVER_SIG_SIZE)] * count + [bytes(SECP_SIG_SIZE)] * count
@@ -121,7 +132,7 @@ def vsize_with(tx, witnesses):
     return t.get_vsize()
 
 
-def sighash(tx, spent, i, leaf, proposal="delving"):
+def sighash(tx, spent, i, leaf, proposal="dual-leaf"):
     return p2mr_sighash(tx, spent, hash_type(leaf), i, leaf, key_version=key_version(leaf, proposal))
 
 
@@ -138,14 +149,14 @@ class Channel:
     def __init__(self, d, keys):
         self.d = d
         self.keys = keys
-        self.proposal = d.get("proposal", "delving")
+        self.proposal = normalize_proposal(d.get("proposal", "dual-leaf"))
         self.truc = bool(d.get("truc", False))
         self.is_hc_secp = self.proposal in ("hashcover-hybrid", "hashcover-musig2")
         self.is_musig2 = self.proposal == "hashcover-musig2"
         self.scripts = {
-            "delving": scripts,
-            "delving-0x03": scripts,
-            "delving-0x07": scripts,
+            "dual-leaf": scripts,
+            "dual-leaf-0x03": scripts,
+            "dual-leaf-0x07": scripts,
             "hashcover": scripts_hashcover,
             "hashcover-hybrid": scripts_hashcover_hybrid,
             "hashcover-musig2": scripts_hashcover_musig2,
@@ -155,9 +166,9 @@ class Channel:
 
     def sign_pqc(self, role, msg, msg_secp=None, *, stateless=False):
         """Return our signature for `role`:
-        - delving: 661 B (SHRINCS + SIGHASH_ALL)
-        - delving-0x03: 793 B (P-521 || SHRINCS + SIGHASH_ALL)
-        - delving-0x07: 857 B (secp256k1 || P-521 || SHRINCS + SIGHASH_ALL)
+        - dual-leaf: 661 B (SHRINCS + SIGHASH_ALL)
+        - dual-leaf-0x03: 793 B (P-521 || SHRINCS + SIGHASH_ALL)
+        - dual-leaf-0x07: 857 B (secp256k1 || P-521 || SHRINCS + SIGHASH_ALL)
         - hashcover: 660 B (SHRINCS, SIGHASH_DEFAULT)
         - hashcover-hybrid / hashcover-musig2 (1-of-1): 724 B packed as secp_64 || shrincs."""
         if self.is_hc_secp:
@@ -165,11 +176,11 @@ class Channel:
             return self.keys.secp[role].sign(msg_secp) + self.keys.shrincs[role].sign(msg, ctx=HASHCOVER_CTX, stateless=stateless)
         if self.proposal == "hashcover":
             return self.keys.shrincs[role].sign(msg, ctx=HASHCOVER_CTX, stateless=stateless)
-        if self.proposal == "delving-0x03":
+        if self.proposal == "dual-leaf-0x03":
             p521_sig = self.keys.p521_pqc[role].sign(msg)
             sh_sig = self.keys.shrincs[role].sign(msg + p521_sig, stateless=stateless)
             return p521_sig + sh_sig + bytes([SIGHASH_ALL])
-        if self.proposal == "delving-0x07":
+        if self.proposal == "dual-leaf-0x07":
             secp_sig = self.keys.secp[role].sign(msg)
             p521_sig = self.keys.p521_pqc[role].sign(msg + secp_sig)
             sh_sig = self.keys.shrincs[role].sign(msg + secp_sig + p521_sig, stateless=stateless)
@@ -183,10 +194,10 @@ class Channel:
                                            msg, msg_secp, sig)
         if self.proposal == "hashcover":
             return verify_hashcover(self.pub("remote", role), msg, sig)
-        if self.proposal == "delving-0x03":
-            return verify_delving_0x03(self.pub("remote", role), msg, sig)
-        if self.proposal == "delving-0x07":
-            return verify_delving_0x07(self.pub("remote", role), msg, sig)
+        if self.proposal == "dual-leaf-0x03":
+            return verify_dual_leaf_0x03(self.pub("remote", role), msg, sig)
+        if self.proposal == "dual-leaf-0x07":
+            return verify_dual_leaf_0x07(self.pub("remote", role), msg, sig)
         return verify_pqc(self.pub("remote", role), msg, sig)
 
     def sig_stack_1(self, sig):
@@ -527,7 +538,7 @@ class Channel:
     def closing_fee(self, leaf_name):
         leaf = self.funding_info().leaves[leaf_name]
         tx = self.closing_tx(0)
-        prop = self.proposal if leaf_name == "pqc" else "delving"
+        prop = self.proposal if leaf_name == "pqc" else "dual-leaf"
         return self.d["feerate"] * vsize_with(tx, [(dummy_sig_stack(leaf, 2, proposal=prop), leaf)])
 
     def closing_sign(self, tx, leaf_name, *, musig2_secnonce=None, musig2_aggnonce=None):
@@ -584,13 +595,13 @@ def build_sweep(inputs, dest_spk, feerate):
     total = sum(i["txout"].nValue for i in inputs)
     tx.vout = [CTxOut(0, dest_spk)]
     fee = feerate * vsize_with(
-        tx, [(dummy_sig_stack(i["leaf"], 1, proposal=i.get("proposal", "delving")) + i["top"], i["leaf"]) for i in inputs])
+        tx, [(dummy_sig_stack(i["leaf"], 1, proposal=i.get("proposal", "dual-leaf")) + i["top"], i["leaf"]) for i in inputs])
     if total - fee < DUST_LIMIT:
         raise ValueError(f"sweep of {total} sat cannot pay its fee of {fee} sat")
     tx.vout[0].nValue = total - fee
     spent = [i["txout"] for i in inputs]
     for n, i in enumerate(inputs):
-        prop = i.get("proposal", "delving")
+        prop = i.get("proposal", "dual-leaf")
         m = sighash(tx, spent, n, i["leaf"], proposal=prop)
         if i.get("hybrid"):
             sig_items = i["signer"](m, sighash_secp(tx, spent, n, i["leaf"]))

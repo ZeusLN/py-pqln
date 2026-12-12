@@ -23,7 +23,7 @@ Paid both ways off-chain (`n = 4` commitment updates) and left open on SHRINCSne
 
 Paid both ways off-chain, then closed cooperatively through the single-leaf `0xc0` 2-of-2
 hybrid funding output (`545 vB`, +50 vB over HashCover SHRINCS alone and 107 vB smaller than
-Delving `0x07`).
+Dual-Leaf `0x07`).
 
 | Step | Height | Size | Witness | Txid |
 |---|---:|---:|---|---|
@@ -48,7 +48,7 @@ confirmations, Alice automatically swept `to_local` through its CSV-6 `0xc0` hyb
 
 Bob broadcast revoked commitment 2; Alice detected the breach and swept both outputs in the
 **same block (height 2301)** to her `0xc0` hybrid P2MR wallet, taking 1,996,658 of 2,000,000
-sat in `569 vB` (107 vB smaller than Delving `0x07`'s `676 vB`).
+sat in `569 vB` (107 vB smaller than Dual-Leaf `0x07`'s `676 vB`).
 
 | Step | Height | Size | Witness | Txid |
 |---|---:|---:|---|---|
@@ -58,7 +58,7 @@ sat in `569 vB` (107 vB smaller than Delving `0x07`'s `676 vB`).
 
 ## Observed Size Comparison on Live Chain
 
-| Transaction | Delving `0xc2` SHRINCS | HashCover `0xc0` SHRINCS | HashCover `0xc0` SHRINCS + secp256k1 |
+| Transaction | Dual-Leaf `0xc2` SHRINCS | HashCover `0xc0` SHRINCS | HashCover `0xc0` SHRINCS + secp256k1 |
 |---|---:|---:|---:|
 | P2MR-funded channel open (1 in, 2 out) | 326 vB | 317 vB | 342 vB |
 | Commitment (2 balance outputs) | 504 vB | 495 vB | 545 vB |

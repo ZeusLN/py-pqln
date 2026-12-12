@@ -7,7 +7,7 @@ not interoperate with any BOLT implementation.
 ## Outputs
 
 Scripts for each mode live in separate modules:
-[pqln/scripts.py](../pqln/scripts.py) (Delving `0xc2`/`0xc4` for `0x01`, `0x03`, `0x07`),
+[pqln/scripts.py](../pqln/scripts.py) (Dual-Leaf P2MR `0xc2`/`0xc4` for `0x01`, `0x03`, `0x07`),
 [pqln/scripts_hashcover.py](../pqln/scripts_hashcover.py) (HashCover `0xc0` SHRINCS alone),
 [pqln/scripts_hashcover_hybrid.py](../pqln/scripts_hashcover_hybrid.py) (HashCover `0xc0`
 SHRINCS + secp256k1 script hybrid), and
@@ -15,10 +15,10 @@ SHRINCS + secp256k1 script hybrid), and
 BIP 327 MuSig2 + SHRINCS hybrid, aggregating 2-of-2 secp256k1 keys via
 [pqln/musig2.py](../pqln/musig2.py)).
 
-### Delving (`pqln/scripts.py`)
+### Dual-Leaf P2MR (`pqln/scripts.py`)
 
 A P2MR tree of one leaf of version `0xc2` or `0xc4` can be spent without running its script, so
-every Delving output has two leaves or more (`scripts.tree()` asserts it). Keys in PQC leaves
+every Dual-Leaf P2MR output has two leaves or more (`scripts.tree()` asserts it). Keys in PQC leaves
 (`0xc2`) are 49-byte typed SHRINCS keys (`0x01 || pubkey`); keys in ECC leaves (`0xc4`) are
 66-byte P-521 keys.
 
@@ -54,13 +54,13 @@ leaf and use single-leaf `0xc0` trees instead.
 
 ## Signature Schemes
 
-| Where | Delving (`--proposal delving`) | HashCover (`--proposal hashcover`) |
+| Where | Dual-Leaf P2MR (`--proposal dual-leaf`) | HashCover (`--proposal hashcover`) |
 |---|---|---|
 | Funding 2-of-2, commitments, HTLCs, `to_local`, revocations, PQC sweeps | SHRINCS alone, `0xc2` key type `0x01` (49 B key), empty context, `key_version` `0x01`, mandatory hash type byte: **661 B** | SHRINCS alone, `0xc0` bare key (48 B key), context `"bitcoin/tapscript"`, `key_version` `0x03`, `SIGHASH_DEFAULT` (no hash type byte): **660 B** |
 | Optional ECC cooperative / `to_remote` leaf | P-521 alone (`0xc4`), 66 B key, 132-133 B sig (disabled by Tripwire) | Not included (no Tripwire; an ECC-only leaf would weaken quantum security) |
 | Funding transaction inputs | With `--pq-wallet`: 2-leaf `0xc2`/`0xc4` P2MR wallet, signed via `0xc2`. Without it: Core P2TR wallet (64 B secp256k1) | With `--pq-wallet`: single-leaf `0xc0` P2MR wallet (control block `0xc1`). Without it: Core P2TR wallet |
 
-Hybrid keys (`0x03`/`0x07` in Delving; `<secp> CHECKSIGVERIFY <shrincs> CHECKSHRINCS` in
+Hybrid keys (`0x03`/`0x07` in Dual-Leaf P2MR; `<secp> CHECKSIGVERIFY <shrincs> CHECKSHRINCS` in
 HashCover) are analyzed in [hybrid-keys.md](hybrid-keys.md),
 [proposals-and-curves.md](proposals-and-curves.md), and [signature-sizes.md](signature-sizes.md).
 
@@ -100,7 +100,7 @@ monotonically and never sign two versions of one state. The counter fits that pe
 ## Fees and TRUC (v3) Commitments
 
 In default (v2) mode, commitment and HTLC transaction fees are fixed when they are signed, sized
-for balanced depth-8 SHRINCS signatures (661 B in Delving `0x01`, 793 B in `0x03`, 857 B in
+for balanced depth-8 SHRINCS signatures (661 B in Dual-Leaf `0x01`, 793 B in `0x03`, 857 B in
 `0x07`, 660 B in HashCover).
 
 With `--truc`, commitments are **zero-fee BIP 431 TRUC (v3)** transactions carrying a 0-sat

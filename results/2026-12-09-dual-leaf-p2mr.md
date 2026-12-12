@@ -1,6 +1,6 @@
-# 2026-12-09: Delving P2MR (`0xc2` / `0xc4`) on SHRINCSnet
+# 2026-12-09: Dual-Leaf P2MR (`0xc2` / `0xc4`) on SHRINCSnet
 
-- **Proposal:** Delving Bitcoin design (`--proposal delving`, active from height 1)
+- **Proposal:** Dual-Leaf P2MR (`--proposal dual-leaf`, active from height 1)
 - **Node:** `shrincsnet/bitcoin-dev` branch `26-12-08-p2mr-shrincs-p521`
 - **Scripts:** [pqln/scripts.py](../pqln/scripts.py) (P2MR `0xc2` PQC typed SHRINCS keys `0x01`, 49 B key, 661 B signatures with mandatory `SIGHASH_ALL`, >= 2 leaves per tree)
 - **Explorer:** https://mempool.shrincsnet.com/tx/\<txid\>

@@ -4,9 +4,9 @@
   1. musig2       (--proposal hashcover-musig2 --pq-wallet):
        coop close (520 vB), breach + penalty (569 vB),
        HTLC-success (503 vB) + sweep, HTLC-timeout (493 vB) + sweep
-  2. delving-0x03 (--proposal delving-0x03 --pq-wallet):
+  2. dual-leaf-0x03 (--proposal dual-leaf-0x03 --pq-wallet):
        coop close (604 vB), breach + penalty (628 vB)
-  3. delving-0x07 (--proposal delving-0x07 --pq-wallet):
+  3. dual-leaf-0x07 (--proposal dual-leaf-0x07 --pq-wallet):
        coop close (652 vB), breach + penalty (676 vB)
   4. truc         (--proposal hashcover --truc --pq-wallet):
        zero-fee v3 TRUC stateless 5,777 B SHRINCS force close (1,788 vB) + v3 P2A CPFP (315 vB)
@@ -37,8 +37,8 @@ DELAY = 2
 
 SUITES = {
     "musig2": ("hashcover-musig2", False, {"alice": (39535, 39536), "bob": (39545, 39546)}, 4, 0),
-    "delving-0x03": ("delving-0x03", False, {"alice": (39635, 39636), "bob": (39645, 39646)}, 2, 0),
-    "delving-0x07": ("delving-0x07", False, {"alice": (39755, 39756), "bob": (39765, 39766)}, 2, 0),
+    "dual-leaf-0x03": ("dual-leaf-0x03", False, {"alice": (39635, 39636), "bob": (39645, 39646)}, 2, 0),
+    "dual-leaf-0x07": ("dual-leaf-0x07", False, {"alice": (39755, 39756), "bob": (39765, 39766)}, 2, 0),
     "truc": ("hashcover", True, {"alice": (39855, 39856), "bob": (39865, 39866)}, 5, 2),
 }
 
@@ -130,7 +130,7 @@ def run_suite(name, ports, results):
         res["htlc_timeout"] = {"commit": fc_t["txid"], "cltv": pa_t["cltv_expiry"], "htlc_tx": ht_tx, "sweep": ht_sw}
         print(f"[{name}] HTLC sweeps done: success={hs_sw}, timeout={ht_sw}", flush=True)
 
-    elif name in ("delving-0x03", "delving-0x07"):
+    elif name in ("dual-leaf-0x03", "dual-leaf-0x07"):
         c_coop = open_ch(2_000_000)
         c_br = open_ch(2_000_000)
         res["funding"] = {"coop": c_coop["funding_txid"], "breach": c_br["funding_txid"]}

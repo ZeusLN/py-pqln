@@ -3,14 +3,14 @@
 
   1. hashcover-musig2: BIP 327 MuSig2 + SHRINCS (520 vB commit/coop, 503 vB HTLC-success,
      plus on-chain HTLC-timeout after CLTV expiry and breach penalty).
-  2. delving-0x03: Delving P2MR 0xc2 chained SHRINCS + P-521 (604 vB commit/coop, 628 vB penalty).
-  3. delving-0x07: Delving P2MR 0xc2 chained SHRINCS + P-521 + secp256k1 (652 vB commit/coop, 676 vB penalty).
+  2. dual-leaf-0x03: Dual-Leaf P2MR 0xc2 chained SHRINCS + P-521 (604 vB commit/coop, 628 vB penalty).
+  3. dual-leaf-0x07: Dual-Leaf P2MR 0xc2 chained SHRINCS + P-521 + secp256k1 (652 vB commit/coop, 676 vB penalty).
   4. hashcover + --truc: zero-fee v3 TRUC commitments with 0-sat P2A anchor (51024e73),
      CPFP-bumped via submitpackage, including a 5,777 B stateless SHRINCS fallback force close
      and a TRUC breach penalty.
 
 Usage: tests/e2e_advanced_regtest.py [--keep] [mode ...]
-  modes: musig2 delving-0x03 delving-0x07 truc (default: all four)"""
+  modes: musig2 dual-leaf-0x03 dual-leaf-0x07 truc (default: all four)"""
 import os
 import shutil
 import subprocess
@@ -119,9 +119,9 @@ def run_suite(name, proposal, truc, ports, bdir, rpc, miner, maddr, tmp):
             assert [len(w) // 2 for w in wit[:3]] == [660, 660, 64], [len(w) // 2 for w in wit]
             assert wit[-1] == "c1"
             assert cc["vsize"] == 520, cc["vsize"]
-        elif proposal == "delving-0x03":
+        elif proposal == "dual-leaf-0x03":
             assert cc["vsize"] == 604, cc["vsize"]
-        elif proposal == "delving-0x07":
+        elif proposal == "dual-leaf-0x07":
             assert cc["vsize"] == 652, cc["vsize"]
 
         # ---- 2: Force close + both sweeps (stateless SHRINCS fallback when truc=True!)
@@ -165,9 +165,9 @@ def run_suite(name, proposal, truc, ports, bdir, rpc, miner, maddr, tmp):
         print(f"  penalty: {pen} ({tx_of(pen)['vsize']} vB)", flush=True)
         if proposal == "hashcover-musig2":
             assert tx_of(pen)["vsize"] == 569
-        elif proposal == "delving-0x03":
+        elif proposal == "dual-leaf-0x03":
             assert tx_of(pen)["vsize"] == 628
-        elif proposal == "delving-0x07":
+        elif proposal == "dual-leaf-0x07":
             assert tx_of(pen)["vsize"] == 676
 
         # ---- 4: HTLC-success (all modes) + HTLC-timeout (musig2 and truc)
@@ -222,7 +222,7 @@ def main():
     keep = "--keep" in sys.argv
     selected = [a for a in sys.argv[1:] if not a.startswith("-")]
     if not selected:
-        selected = ["musig2", "delving-0x03", "delving-0x07", "truc"]
+        selected = ["musig2", "dual-leaf-0x03", "dual-leaf-0x07", "truc"]
 
     tmp = tempfile.mkdtemp(prefix="pqln-adv-e2e-")
     print(f"datadir {tmp}", flush=True)
@@ -246,8 +246,8 @@ def main():
 
         specs = {
             "musig2": ("hashcover-musig2", False, {"alice": (30135, 30136), "bob": (30145, 30146)}),
-            "delving-0x03": ("delving-0x03", False, {"alice": (30235, 30236), "bob": (30245, 30246)}),
-            "delving-0x07": ("delving-0x07", False, {"alice": (30335, 30336), "bob": (30345, 30346)}),
+            "dual-leaf-0x03": ("dual-leaf-0x03", False, {"alice": (30235, 30236), "bob": (30245, 30246)}),
+            "dual-leaf-0x07": ("dual-leaf-0x07", False, {"alice": (30335, 30336), "bob": (30345, 30346)}),
             "truc": ("hashcover", True, {"alice": (30435, 30436), "bob": (30445, 30446)}),
         }
         for key in selected:

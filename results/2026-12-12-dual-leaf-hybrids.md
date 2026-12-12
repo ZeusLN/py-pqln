@@ -1,12 +1,12 @@
-# 2026-12-12: Delving Chained Hybrids (`0x03` and `0x07`) on SHRINCSnet
+# 2026-12-12: Dual-Leaf P2MR Chained Hybrids (`0x03` and `0x07`) on SHRINCSnet
 
-- **Proposals:** `--proposal delving-0x03` (`SHRINCS + P-521`, 115 B key, 793 B chained sig) and `--proposal delving-0x07` (`SHRINCS + P-521 + secp256k1`, 147 B key, 857 B chained sig), both in P2MR leaf version `0xc2`
+- **Proposals:** `--proposal dual-leaf-0x03` (`SHRINCS + P-521`, 115 B key, 793 B chained sig) and `--proposal dual-leaf-0x07` (`SHRINCS + P-521 + secp256k1`, 147 B key, 857 B chained sig), both in P2MR leaf version `0xc2`
 - **Node:** `shrincsnet/bitcoin-dev` branch `26-12-08-p2mr-shrincs-p521` at commit `52785a9`
 - **Scripts:** [pqln/scripts.py](../pqln/scripts.py)
 - **Runner:** [tools/live_advanced.py](../tools/live_advanced.py) (`--pq-wallet`)
 - **Explorer:** https://mempool.shrincsnet.com/tx/\<txid\>
 
-## 1. Delving `0x03` (`SHRINCS + P-521`)
+## 1. Dual-Leaf `0x03` (`SHRINCS + P-521`)
 
 Every spend verifies a chained 793-byte signature (`P-521 132 B || SHRINCS 660 B || 0x01`)
 with `key_version = 0x03`.
@@ -19,7 +19,7 @@ with `key_version = 0x03`.
 | Revoked commitment 2 (Bob) | 2324 | 604 vB | `0xc2`, `ctrl = 33 B`, `[793 B, 793 B]` | [`ec6d4d85...fd7ced`](https://mempool.shrincsnet.com/tx/ec6d4d85377c680e75e3ab43ec803f7a49317e990081297be8a86781acfd7ced) |
 | Same-block penalty (Alice, 2 inputs) | 2324 | 628 vB | Revoke (`[793 B, 32 B]`) + `to_remote` (`[793 B]`) | [`6290b864...cd1051`](https://mempool.shrincsnet.com/tx/6290b864a78288fff96465003bc5c1bb447953b130c1307ba116fd9595cd1051) |
 
-## 2. Delving `0x07` (`SHRINCS + P-521 + secp256k1`)
+## 2. Dual-Leaf `0x07` (`SHRINCS + P-521 + secp256k1`)
 
 Every spend verifies a chained 857-byte 3-way signature
 (`secp256k1 64 B || P-521 132 B || SHRINCS 660 B || 0x01`) with `key_version = 0x07`.

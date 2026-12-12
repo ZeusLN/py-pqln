@@ -1,6 +1,6 @@
 """A one-address P2MR wallet, so channels can be funded and CPFP-bumped with P2MR coins.
 
-- Delving (0x01 / 0x03 / 0x07): 2-leaf P2MR tree (0xc2 PQC leaf + 0xc4 P-521 leaf).
+- Dual-Leaf P2MR (0x01 / 0x03 / 0x07): 2-leaf P2MR tree (0xc2 PQC leaf + 0xc4 P-521 leaf).
 - HashCover: single-leaf 0xc0 P2MR tree: `<SHRINCS_48> OP_CHECKSHRINCS` (ctrl = 0xc1).
 - HashCover hybrid / MuSig2: single-leaf 0xc0 P2MR tree:
   `<secp_32> OP_CHECKSIGVERIFY <SHRINCS_48> OP_CHECKSHRINCS` (ctrl = 0xc1).
@@ -13,7 +13,7 @@ import time
 
 from . import scripts, scripts_hashcover, scripts_hashcover_hybrid
 from .chain import RPCError
-from .channel import DUST_LIMIT, dummy_sig_stack, set_witness, sighash, sighash_secp, vsize_with
+from .channel import DUST_LIMIT, dummy_sig_stack, normalize_proposal, set_witness, sighash, sighash_secp, vsize_with
 from .fw import (
     KEY_TYPE_HYBRID,
     KEY_TYPE_HYBRID_SECP256K1,
@@ -39,12 +39,13 @@ TRUC_CHILD_MAX_VSIZE = 1000
 
 
 class PqWallet:
-    def __init__(self, node_seed, keydir, rpc, proposal="delving"):
+    def __init__(self, node_seed, keydir, rpc, proposal="dual-leaf"):
         os.makedirs(keydir, exist_ok=True)
         self.rpc = rpc
+        proposal = normalize_proposal(proposal)
         self.proposal = proposal
-        state_name = "wallet-shrincs.json" if proposal == "delving" else f"wallet-shrincs-{proposal}.json"
-        seed_tag = b"pqln/wallet/shrincs" if proposal == "delving" else f"pqln/wallet/shrincs/{proposal}".encode()
+        state_name = "wallet-shrincs.json" if proposal == "dual-leaf" else f"wallet-shrincs-{proposal}.json"
+        seed_tag = b"pqln/wallet/shrincs" if proposal == "dual-leaf" else f"pqln/wallet/shrincs/{proposal}".encode()
         self.shrincs = ShrincsSigner(os.path.join(keydir, state_name),
                                      hashlib.sha384(node_seed + seed_tag).digest())
         self.secp = None
@@ -60,18 +61,18 @@ class PqWallet:
             self.tree = scripts_hashcover.tree([
                 ("pqc", CScript([self.shrincs.pubkey, OP_CHECKSHRINCS]), LEAF_VERSION_TAPSCRIPT),
             ])
-        elif proposal == "delving-0x03":
-            self.p521 = P521Key(hashlib.sha256(node_seed + b"pqln/wallet/p521/delving-0x03").digest())
-            self.p521_pqc = P521Key(hashlib.sha256(node_seed + b"pqln/wallet/p521_pqc/delving-0x03").digest())
+        elif proposal == "dual-leaf-0x03":
+            self.p521 = P521Key(hashlib.sha256(node_seed + b"pqln/wallet/p521/dual-leaf-0x03").digest())
+            self.p521_pqc = P521Key(hashlib.sha256(node_seed + b"pqln/wallet/p521_pqc/dual-leaf-0x03").digest())
             pk = bytes([KEY_TYPE_HYBRID]) + self.shrincs.pubkey + self.p521_pqc.pubkey
             self.tree = scripts.tree([
                 ("pqc", CScript([pk, OP_CHECKSIG]), LEAF_VERSION_PQC),
                 ("ecc", CScript([self.p521.pubkey, OP_CHECKSIG]), LEAF_VERSION_ECC),
             ])
-        elif proposal == "delving-0x07":
-            self.p521 = P521Key(hashlib.sha256(node_seed + b"pqln/wallet/p521/delving-0x07").digest())
-            self.p521_pqc = P521Key(hashlib.sha256(node_seed + b"pqln/wallet/p521_pqc/delving-0x07").digest())
-            self.secp = Secp256k1Key(hashlib.sha256(node_seed + b"pqln/wallet/secp256k1/delving-0x07").digest())
+        elif proposal == "dual-leaf-0x07":
+            self.p521 = P521Key(hashlib.sha256(node_seed + b"pqln/wallet/p521/dual-leaf-0x07").digest())
+            self.p521_pqc = P521Key(hashlib.sha256(node_seed + b"pqln/wallet/p521_pqc/dual-leaf-0x07").digest())
+            self.secp = Secp256k1Key(hashlib.sha256(node_seed + b"pqln/wallet/secp256k1/dual-leaf-0x07").digest())
             pk = bytes([KEY_TYPE_HYBRID_SECP256K1]) + self.shrincs.pubkey + self.p521_pqc.pubkey + self.secp.pubkey
             self.tree = scripts.tree([
                 ("pqc", CScript([pk, OP_CHECKSIG]), LEAF_VERSION_PQC),
@@ -111,10 +112,10 @@ class PqWallet:
             return [self.shrincs.sign(m, ctx=HASHCOVER_CTX), self.secp.sign(ms)]
         if self.proposal == "hashcover":
             return [self.shrincs.sign(m, ctx=HASHCOVER_CTX)]
-        if self.proposal == "delving-0x03":
+        if self.proposal == "dual-leaf-0x03":
             p521_sig = self.p521_pqc.sign(m)
             return [p521_sig + self.shrincs.sign(m + p521_sig) + bytes([SIGHASH_ALL])]
-        if self.proposal == "delving-0x07":
+        if self.proposal == "dual-leaf-0x07":
             secp_sig = self.secp.sign(m)
             p521_sig = self.p521_pqc.sign(m + secp_sig)
             return [secp_sig + p521_sig + self.shrincs.sign(m + secp_sig + p521_sig) + bytes([SIGHASH_ALL])]

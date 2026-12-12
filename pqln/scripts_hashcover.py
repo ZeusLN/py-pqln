@@ -5,7 +5,7 @@ run BIP 342 tapscript at every tree depth, including single-leaf trees (m = 0,
 1-byte control block 0xc1). Keys are bare 48-byte SHRINCS public keys checked by
 OP_CHECKSHRINCS / OP_CHECKSHRINCSVERIFY.
 
-Unlike the Delving proposal, HashCover has no Tripwire and no P-521 leaf version.
+Unlike Dual-Leaf P2MR, HashCover has no Tripwire and no P-521 leaf version.
 Single-leaf outputs (funding, to_remote, and the node's P2MR wallet) therefore
 have no elliptic-curve spend path and save a 32-byte Merkle sibling on every spend.
 

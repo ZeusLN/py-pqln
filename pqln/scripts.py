@@ -1,4 +1,4 @@
-"""P2MR script trees of a Delving-proposal channel (leaf versions 0xc2 and 0xc4).
+"""P2MR script trees of a Dual-Leaf P2MR channel (leaf versions 0xc2 and 0xc4).
 
 Every tree here has two leaves or more: a P2MR tree of one leaf of version 0xc2
 or 0xc4 is valid to spend without running its script, so anyone could take it.

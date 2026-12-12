@@ -183,7 +183,7 @@ class ChannelRuntime:
             log.info("channel %s is NORMAL", self.d["channel_id"][:8])
 
     # ---------------------------------------------------------------- opening
-    def check_keys(self, keys, proposal="delving"):
+    def check_keys(self, keys, proposal="dual-leaf"):
         if proposal in ("hashcover", "hashcover-hybrid", "hashcover-musig2"):
             secp_len = 33 if proposal == "hashcover-musig2" else 32
             for role in ("funding", "htlc", "delayed", "payment", "revocation"):
@@ -196,9 +196,9 @@ class ChannelRuntime:
                         raise ProtocolError(f"bad HashCover secp256k1 {role}_secp key")
             return
         expected = {
-            "delving": (49, KEY_TYPE_SHRINCS),
-            "delving-0x03": (115, KEY_TYPE_HYBRID),
-            "delving-0x07": (147, KEY_TYPE_HYBRID_SECP256K1),
+            "dual-leaf": (49, KEY_TYPE_SHRINCS),
+            "dual-leaf-0x03": (115, KEY_TYPE_HYBRID),
+            "dual-leaf-0x07": (147, KEY_TYPE_HYBRID_SECP256K1),
         }[proposal]
         for role in ("funding", "htlc", "delayed", "payment", "revocation"):
             k = bytes.fromhex(keys[role])
@@ -223,7 +223,7 @@ class ChannelRuntime:
 
     async def cmd_open(self, funding_sat):
         d = self.d
-        proposal = d.get("proposal", "delving")
+        proposal = d.get("proposal", "dual-leaf")
         await self.load_keys()
         d["local_keys"] = self.keys.public(proposal)
         self.save()
@@ -293,7 +293,7 @@ class ChannelRuntime:
 
     async def flow_accept(self, msg):
         d = self.d
-        proposal = msg.get("proposal", "delving")
+        proposal = msg.get("proposal", "dual-leaf")
         if proposal not in PROPOSALS:
             raise ProtocolError(f"unknown proposal {proposal}")
         if proposal != self.node.proposal:
@@ -833,7 +833,7 @@ class ChannelRuntime:
         snap = d.get("snap", {"bal": {"opener": 0, "accepter": 0}, "htlcs": []})
         return {
             "channel_id": d["channel_id"], "peer_id": d["peer_id"], "state": d["state"],
-            "proposal": d.get("proposal", "delving"), "truc": bool(d.get("truc", False)),
+            "proposal": d.get("proposal", "dual-leaf"), "truc": bool(d.get("truc", False)),
             "is_opener": d["is_opener"], "capacity_sat": d.get("funding_sat"),
             "local_msat": snap["bal"][self.me], "remote_msat": snap["bal"][self.them],
             "htlcs": snap["htlcs"], "local_n": d.get("local_n"), "remote_n": d.get("remote_n"),
@@ -1074,8 +1074,8 @@ def main():
     p.add_argument("--delay", type=int, default=6, help="to_self_delay we ask of the peer")
     p.add_argument("--min-depth", type=int, default=1)
     p.add_argument("--poll", type=float, default=1.0)
-    p.add_argument("--proposal", default="delving", choices=list(PROPOSALS),
-                   help="P2MR proposal: delving, delving-0x03, delving-0x07, hashcover, hashcover-hybrid, hashcover-musig2")
+    p.add_argument("--proposal", default="dual-leaf", choices=list(PROPOSALS),
+                   help="P2MR proposal: dual-leaf, dual-leaf-0x03, dual-leaf-0x07, hashcover, hashcover-hybrid, hashcover-musig2")
     p.add_argument("--truc", action="store_true",
                    help="use zero-fee TRUC (v3) commitments with a 0-sat P2A anchor, CPFP-bumped via submitpackage")
     p.add_argument("--pq-wallet", action="store_true",

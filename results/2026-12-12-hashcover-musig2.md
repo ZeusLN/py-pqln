@@ -9,7 +9,7 @@
 ## 1. Cooperative Close (0.02 sBTC)
 
 Single-leaf `0xc0` funding spend with one aggregated 64 B MuSig2 signature + two 660 B SHRINCS
-signatures (`520 vB`, -25 vB vs. non-MuSig2 `545 vB`, -132 vB vs. Delving `0x07` `652 vB`).
+signatures (`520 vB`, -25 vB vs. non-MuSig2 `545 vB`, -132 vB vs. Dual-Leaf `0x07` `652 vB`).
 
 | Step | Height | Size | Witness | Txid |
 |---|---:|---:|---|---|

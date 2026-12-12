@@ -4,7 +4,7 @@ A prototype post-quantum Lightning channel using **SHRINCS** (stateful hash-base
 **Pay-to-Merkle-Root** (P2MR, witness v2) outputs. It supports both post-quantum soft-fork
 proposals running side by side on [SHRINCSnet](https://shrincsnet.com) and on local regtest:
 
-- **Delving Bitcoin design** (`--proposal delving`, `delving-0x03`, `delving-0x07`; active from height 1 on SHRINCSnet):
+- **Dual-Leaf P2MR** (`--proposal dual-leaf`, `dual-leaf-0x03`, `dual-leaf-0x07`; active from height 1 on SHRINCSnet):
   P2MR leaf versions `0xc2` (typed keys: `0x01` SHRINCS, `0x03` SHRINCS+P-521, `0x07`
   SHRINCS+P-521+secp256k1) and `0xc4` (ECC P-521, disabled by the Tripwire), scripts in
   [pqln/scripts.py](pqln/scripts.py).
@@ -41,7 +41,7 @@ Each proposal has its own regtest end-to-end test script (~90-110 s each, runnin
 close, force close + sweeps, revoked commitment + penalty, and held HTLC + HTLC-success):
 
 ```sh
-# Delving P2MR (0xc2 / 0xc4)
+# Dual-Leaf P2MR (0xc2 / 0xc4)
 python3 tests/e2e_regtest.py
 python3 tests/e2e_regtest.py --pq-wallet
 
@@ -53,7 +53,7 @@ python3 tests/e2e_hashcover_regtest.py --pq-wallet
 python3 tests/e2e_hashcover_hybrid_regtest.py
 python3 tests/e2e_hashcover_hybrid_regtest.py --pq-wallet
 
-# Advanced suite: MuSig2+SHRINCS, Delving 0x03/0x07, TRUC v3 + P2A stateless fallback, HTLC-timeout
+# Advanced suite: MuSig2+SHRINCS, Dual-Leaf 0x03/0x07, TRUC v3 + P2A stateless fallback, HTLC-timeout
 python3 tests/e2e_advanced_regtest.py
 
 # Reproduce exact vsize comparison tables across proposals and curves
@@ -76,13 +76,13 @@ python3 -m pqln.cli --control 39736 pay <invoice> [channel_id]
 python3 -m pqln.cli --control 39736 close <channel_id> pqc   # or forceclose
 ```
 
-Use `--proposal` with `delving`, `delving-0x03`, `delving-0x07`, `hashcover`,
+Use `--proposal` with `dual-leaf`, `dual-leaf-0x03`, `dual-leaf-0x07`, `hashcover`,
 `hashcover-hybrid`, or `hashcover-musig2`, and add `--truc` for zero-fee v3 commitments with P2A
 anchors.
 
 ## Measured Sizes (All Verified Live on SHRINCSnet, Depth-8 SHRINCS)
 
-| Transaction | Delving `0x01` | Delving `0x03` | Delving `0x07` | HashCover `0xc0` | HC + secp256k1 | HC + MuSig2 |
+| Transaction | Dual-Leaf `0x01` | Dual-Leaf `0x03` | Dual-Leaf `0x07` | HashCover `0xc0` | HC + secp256k1 | HC + MuSig2 |
 |---|---:|---:|---:|---:|---:|---:|
 | Funding (1 P2MR in, 2 out) | 326 vB | 375 vB | 399 vB | 317 vB | 342 vB | 342 vB |
 | Commitment / coop close | 504 vB | 604 vB | 652 vB | 495 vB | 545 vB | 520 vB |
@@ -101,19 +101,19 @@ Full transaction logs, heights, sizes, and explorer links live in [results/](res
 
 | Run | Proposal / Mode | Highlights | Full Log |
 |---|---|---|---|
-| 2026-12-09 | Delving `0x01` (`0xc2`/`0xc4`) | Open PQ channel (`34ac3169...`), force close + CSV-6 sweep (`283 vB`), PQ breach penalty (`528 vB`) | [results/2026-12-09-delving-p2mr.md](results/2026-12-09-delving-p2mr.md) |
+| 2026-12-09 | Dual-Leaf `0x01` (`0xc2`/`0xc4`) | Open PQ channel (`34ac3169...`), force close + CSV-6 sweep (`283 vB`), PQ breach penalty (`528 vB`) | [results/2026-12-09-dual-leaf-p2mr.md](results/2026-12-09-dual-leaf-p2mr.md) |
 | 2026-12-12 | HashCover (`0xc0`) | Open PQ channel (`cf70a68b...`), single-leaf coop close (`495 vB`), force close + sweeps (`274`/`283 vB`), penalty (`519 vB`) | [results/2026-12-12-hashcover.md](results/2026-12-12-hashcover.md) |
 | 2026-12-12 | HashCover Hybrid (`0xc0` + secp256k1) | Open hybrid channel (`87c3d55f...`), coop close (`545 vB`), force close + sweeps (`299`/`308 vB`), penalty (`569 vB`) | [results/2026-12-12-hashcover-hybrid.md](results/2026-12-12-hashcover-hybrid.md) |
 | 2026-12-12 | HashCover MuSig2 (`0xc0` + BIP 327) | Coop close (`520 vB`), penalty (`569 vB`), live **HTLC-success** (`503 vB`) + **HTLC-timeout** (`493 vB`) | [results/2026-12-12-hashcover-musig2.md](results/2026-12-12-hashcover-musig2.md) |
-| 2026-12-12 | Delving Chained Hybrids (`0x03` & `0x07`) | Live `0x03` (`604 vB` coop, `628 vB` penalty) and `0x07` (`652 vB` coop, `676 vB` penalty) | [results/2026-12-12-delving-hybrids.md](results/2026-12-12-delving-hybrids.md) |
+| 2026-12-12 | Dual-Leaf Chained Hybrids (`0x03` & `0x07`) | Live `0x03` (`604 vB` coop, `628 vB` penalty) and `0x07` (`652 vB` coop, `676 vB` penalty) | [results/2026-12-12-dual-leaf-hybrids.md](results/2026-12-12-dual-leaf-hybrids.md) |
 | 2026-12-12 | TRUC v3 + P2A + Stateless 5,777 B SHRINCS | Zero-fee v3 stateless commitment (`1,788 vB`) + v3 P2A CPFP (`315 vB`), plus TRUC HTLC-success (`478 vB`) & HTLC-timeout (`468 vB`) | [results/2026-12-12-truc-p2a-stateless.md](results/2026-12-12-truc-p2a-stateless.md) |
 
 ## Documentation
 
 - [docs/design.md](docs/design.md): channel outputs, scripts, funding, revocation, SHRINCS state, and fees
-- [docs/proposals-and-curves.md](docs/proposals-and-curves.md): side-by-side proposal and curve comparison matrices (Delving, HashCover P2MR, HashCover Taproot, hybrids, MuSig2, BOLT 3)
+- [docs/proposals-and-curves.md](docs/proposals-and-curves.md): side-by-side proposal and curve comparison matrices (Dual-Leaf P2MR, HashCover P2MR, HashCover Taproot, hybrids, MuSig2, BOLT 3)
 - [docs/signature-sizes.md](docs/signature-sizes.md): raw signature sizes, SHRINCS length formula and tree shapes, witness discount, BOLT HTLC limits, and consensus/relay bounds
-- [docs/hybrid-keys.md](docs/hybrid-keys.md): Delving chained hybrids (`0x03`, `0x07`) and HashCover script hybrids
+- [docs/hybrid-keys.md](docs/hybrid-keys.md): Dual-Leaf P2MR chained hybrids (`0x03`, `0x07`) and HashCover script hybrids
 - [results/README.md](results/README.md): index of live SHRINCSnet experiment runs
 
 ## Not Done

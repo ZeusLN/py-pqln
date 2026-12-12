@@ -27,7 +27,7 @@ STRUCTURE = bytes([1, 8])
 CAPACITY = 256
 SHRINCS_SIG_SIZE = 660
 SHRINCS_STATELESS_SIG_SIZE = 5777
-# Signatures as pushed in Delving PQC (0xc2) leaves (mandatory hash type byte).
+# Signatures as pushed in Dual-Leaf P2MR PQC (0xc2) leaves (mandatory hash type byte).
 PQC_SIG_SIZE = SHRINCS_SIG_SIZE + 1
 PQC_HYBRID_03_SIG_SIZE = 132 + SHRINCS_SIG_SIZE + 1
 PQC_HYBRID_07_SIG_SIZE = 64 + 132 + SHRINCS_SIG_SIZE + 1
@@ -37,7 +37,7 @@ HASHCOVER_CTX = b"bitcoin/tapscript"
 HASHCOVER_KEY_VERSION = 0x03
 # BIP 340 Schnorr signature (SIGHASH_DEFAULT) for HashCover secp256k1 script hybrids.
 SECP_SIG_SIZE = 64
-# A P-521 signature with an explicit hash type, in the Delving ECC (0xc4) leaf version.
+# A P-521 signature with an explicit hash type, in the Dual-Leaf P2MR ECC (0xc4) leaf version.
 ECC_SIG_SIZE = 133
 
 SHRINCS_ROLES = ("funding", "htlc", "delayed", "payment", "revocation")
@@ -126,7 +126,7 @@ def verify_pqc(pqc_pubkey, msg, sig_with_ht):
     return shrincs.shrincs_verify(msg, sig_with_ht[:-1], b"", pqc_pubkey[1:])
 
 
-def verify_delving_0x03(pqc_pubkey, msg, sig_with_ht):
+def verify_dual_leaf_0x03(pqc_pubkey, msg, sig_with_ht):
     """Check a chained 0x03 (SHRINCS + P-521) signature: p521_132 || shrincs || ht."""
     if len(pqc_pubkey) != 115 or pqc_pubkey[0] != KEY_TYPE_HYBRID or len(sig_with_ht) < 134:
         return False
@@ -136,7 +136,7 @@ def verify_delving_0x03(pqc_pubkey, msg, sig_with_ht):
             and shrincs.shrincs_verify(msg + p521_sig, shrincs_sig, b"", shrincs_pk))
 
 
-def verify_delving_0x07(pqc_pubkey, msg, sig_with_ht):
+def verify_dual_leaf_0x07(pqc_pubkey, msg, sig_with_ht):
     """Check a chained 0x07 (SHRINCS + P-521 + secp256k1) signature: secp_64 || p521_132 || shrincs || ht."""
     if len(pqc_pubkey) != 147 or pqc_pubkey[0] != KEY_TYPE_HYBRID_SECP256K1 or len(sig_with_ht) < 198:
         return False
@@ -224,7 +224,7 @@ class ChannelKeys:
     def revocation_hash(self, n):
         return hashlib.sha256(self.per_commitment_secret(n)).digest()
 
-    def public(self, proposal="delving"):
+    def public(self, proposal="dual-leaf"):
         if proposal == "hashcover":
             return {role: s.pubkey.hex() for role, s in self.shrincs.items()}
         if proposal == "hashcover-hybrid":
@@ -235,12 +235,12 @@ class ChannelKeys:
             pub = {role: s.pubkey.hex() for role, s in self.shrincs.items()}
             pub.update({f"{role}_secp": k.compressed.hex() for role, k in self.secp.items()})
             return pub
-        if proposal == "delving-0x03":
+        if proposal == "dual-leaf-0x03":
             pub = {role: (bytes([KEY_TYPE_HYBRID]) + s.pubkey + self.p521_pqc[role].pubkey).hex()
                    for role, s in self.shrincs.items()}
             pub.update({role: k.pubkey.hex() for role, k in self.p521.items()})
             return pub
-        if proposal == "delving-0x07":
+        if proposal == "dual-leaf-0x07":
             pub = {role: (bytes([KEY_TYPE_HYBRID_SECP256K1]) + s.pubkey + self.p521_pqc[role].pubkey
                           + self.secp[role].pubkey).hex()
                    for role, s in self.shrincs.items()}

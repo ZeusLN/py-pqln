@@ -22,7 +22,7 @@ Paid both ways off-chain (`n = 4` commitment updates) and left open on SHRINCSne
 ## 2. Cooperative Close (0.02 sBTC)
 
 Paid both ways off-chain, then closed cooperatively through the single-leaf `0xc0` 2-of-2
-funding output (saving 9 vB vs. Delving `0xc2`'s 504 vB).
+funding output (saving 9 vB vs. Dual-Leaf `0xc2`'s 504 vB).
 
 | Step | Height | Size | Witness | Txid |
 |---|---:|---:|---|---|
@@ -32,7 +32,7 @@ funding output (saving 9 vB vs. Delving `0xc2`'s 504 vB).
 ## 3. Force Close and Sweeps (0.02 sBTC)
 
 Alice paid Bob 500,000 sat and force-closed with commitment 2. Bob swept `to_remote` through
-its single-leaf `0xc0` output (`274 vB`, saving 9 vB vs. Delving `0xc2`'s `283 vB`). Once
+its single-leaf `0xc0` output (`274 vB`, saving 9 vB vs. Dual-Leaf `0xc2`'s `283 vB`). Once
 commitment 2 hit 6 confirmations at height 2291, Alice automatically swept `to_local` through
 its CSV-6 `0xc0` leaf (`283 vB`) back to her P2MR wallet.
 
@@ -47,7 +47,7 @@ its CSV-6 `0xc0` leaf (`283 vB`) back to her P2MR wallet.
 
 Bob broadcast revoked commitment 2; Alice detected the breach and swept both outputs in the
 **same block (height 2286)** to her `0xc0` P2MR wallet, taking 1,996,958 of 2,000,000 sat in
-`519 vB` (saving 9 vB vs. Delving `0xc2`'s `528 vB`).
+`519 vB` (saving 9 vB vs. Dual-Leaf `0xc2`'s `528 vB`).
 
 | Step | Height | Size | Witness | Txid |
 |---|---:|---:|---|---|
@@ -57,7 +57,7 @@ Bob broadcast revoked commitment 2; Alice detected the breach and swept both out
 
 ## Observed Size Comparison on Live Chain
 
-| Transaction | Delving `0xc2` (2026-12-09) | HashCover `0xc0` (2026-12-12) | Delta |
+| Transaction | Dual-Leaf `0xc2` (2026-12-09) | HashCover `0xc0` (2026-12-12) | Delta |
 |---|---:|---:|---:|
 | P2MR-funded channel open (1 in, 2 out) | 326 vB | 317 vB | -9 vB |
 | Commitment (2 balance outputs) | 504 vB | 495 vB | -9 vB |
