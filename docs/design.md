@@ -7,12 +7,13 @@ not interoperate with any BOLT implementation.
 ## Outputs
 
 Scripts for each mode live in separate modules:
-[pqln/scripts.py](../pqln/scripts.py) (Delving `0xc2`/`0xc4`),
-[pqln/scripts_hashcover.py](../pqln/scripts_hashcover.py) (HashCover `0xc0` SHRINCS alone), and
+[pqln/scripts.py](../pqln/scripts.py) (Delving `0xc2`/`0xc4` for `0x01`, `0x03`, `0x07`),
+[pqln/scripts_hashcover.py](../pqln/scripts_hashcover.py) (HashCover `0xc0` SHRINCS alone),
 [pqln/scripts_hashcover_hybrid.py](../pqln/scripts_hashcover_hybrid.py) (HashCover `0xc0`
-SHRINCS + secp256k1 script hybrid: `<secp_32> OP_CHECKSIGVERIFY <shrincs_48> OP_CHECKSHRINCS`
-for 1-of-1 leaves and `<s1> OP_CHECKSIGVERIFY <s2> OP_CHECKSIGVERIFY <k1> OP_CHECKSHRINCSVERIFY
-<k2> OP_CHECKSHRINCS` for 2-of-2 leaves).
+SHRINCS + secp256k1 script hybrid), and
+[pqln/scripts_hashcover_musig2.py](../pqln/scripts_hashcover_musig2.py) (HashCover `0xc0`
+BIP 327 MuSig2 + SHRINCS hybrid, aggregating 2-of-2 secp256k1 keys via
+[pqln/musig2.py](../pqln/musig2.py)).
 
 ### Delving (`pqln/scripts.py`)
 
@@ -96,12 +97,18 @@ update uses one funding signature per side, plus one HTLC signature per HTLC.
 Lightning already needs the property SHRINCS asks for: a signer must persist channel state
 monotonically and never sign two versions of one state. The counter fits that persistence.
 
-## Fees
+## Fees and TRUC (v3) Commitments
 
-Commitment and HTLC transaction fees are fixed when they are signed, so their weight is computed
-with fixed-size placeholders (661 B in Delving, 660 B in HashCover). There are no anchors. With
-variable-size signatures, zero-fee commitments with a P2A anchor and TRUC (v3) would let the fee
-follow the actual broadcast weight.
+In default (v2) mode, commitment and HTLC transaction fees are fixed when they are signed, sized
+for balanced depth-8 SHRINCS signatures (661 B in Delving `0x01`, 793 B in `0x03`, 857 B in
+`0x07`, 660 B in HashCover).
+
+With `--truc`, commitments are **zero-fee BIP 431 TRUC (v3)** transactions carrying a 0-sat
+Pay-to-Anchor (`51024e73`) output. On force close or breach, the broadcaster builds a v3 CPFP
+child spending the P2A anchor plus one confirmed P2MR wallet UTXO, sizing the fee dynamically to
+the actual parent + child weight, and submits both atomically via `submitpackage`. This supports
+variable-size signatures including the 5,777-byte stateless SHRINCS fallback
+(`forceclose <cid> stateless`).
 
 See [signature-sizes.md](signature-sizes.md) for the exact BOLT `commitment_signed` HTLC limits
 across signature sizes and curves.

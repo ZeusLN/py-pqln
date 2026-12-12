@@ -1,10 +1,14 @@
 # Hybrid keys
 
-pqln supports SHRINCS-only channels (`--proposal delving` with `0xc2` key type `0x01`, and
-`--proposal hashcover` with `0xc0` bare 48-byte keys) as well as live **HashCover
-`SHRINCS + secp256k1` script-hybrid channels** (`--proposal hashcover-hybrid`, implemented in
-[pqln/scripts_hashcover_hybrid.py](../pqln/scripts_hashcover_hybrid.py)). Both proposals support
-hybrid signatures that require breaking both SHRINCS and an elliptic curve to forge.
+pqln implements both SHRINCS-only channels (`--proposal delving`, `--proposal hashcover`) and all
+four live hybrid modes:
+
+- **Delving `0x03` (`--proposal delving-0x03`):** chained `SHRINCS + P-521` in `0xc2` (`793 B` sig)
+- **Delving `0x07` (`--proposal delving-0x07`):** chained `SHRINCS + P-521 + secp256k1` in `0xc2` (`857 B` sig)
+- **HashCover hybrid (`--proposal hashcover-hybrid`):** `<secp> CHECKSIGVERIFY <shrincs> CHECKSHRINCS` in `0xc0`
+- **HashCover MuSig2 (`--proposal hashcover-musig2`):** BIP 327 MuSig2 aggregated secp256k1 on 2-of-2 spends + SHRINCS in `0xc0`
+
+All four have been tested on regtest and confirmed live on SHRINCSnet (see [../results/README.md](../results/README.md)).
 
 For full transaction size and security comparisons across all proposals and curve combinations,
 see [proposals-and-curves.md](proposals-and-curves.md) and [signature-sizes.md](signature-sizes.md).
