@@ -176,7 +176,13 @@ class ChannelRuntime:
             log.info("channel %s is NORMAL", self.d["channel_id"][:8])
 
     # ---------------------------------------------------------------- opening
-    def check_keys(self, keys):
+    def check_keys(self, keys, proposal="delving"):
+        if proposal == "hashcover":
+            for role in ("funding", "htlc", "delayed", "payment", "revocation"):
+                k = bytes.fromhex(keys[role])
+                if len(k) != 48:
+                    raise ProtocolError(f"bad HashCover SHRINCS {role} key")
+            return
         for role in ("funding", "htlc", "delayed", "payment", "revocation"):
             k = bytes.fromhex(keys[role])
             if len(k) != 49 or k[0] != 0x01:
@@ -187,16 +193,17 @@ class ChannelRuntime:
 
     async def cmd_open(self, funding_sat):
         d = self.d
+        proposal = d.get("proposal", "delving")
         await self.load_keys()
-        d["local_keys"] = self.keys.public()
+        d["local_keys"] = self.keys.public(proposal)
         self.save()
         await self.send({
-            "type": "open_channel", "funding_sat": funding_sat, "feerate": d["feerate"],
+            "type": "open_channel", "proposal": proposal, "funding_sat": funding_sat, "feerate": d["feerate"],
             "dust_limit": d["dust_limit"], "to_self_delay": d["remote_delay"], "keys": d["local_keys"],
             "first_revocation_hash": self.keys.revocation_hash(0).hex(),
         })
         acc = await self.recv("accept_channel")
-        self.check_keys(acc["keys"])
+        self.check_keys(acc["keys"], proposal)
         d["remote_keys"] = acc["keys"]
         d["local_delay"] = acc["to_self_delay"]
         d["min_depth"] = acc["minimum_depth"]
@@ -248,13 +255,19 @@ class ChannelRuntime:
 
     async def flow_accept(self, msg):
         d = self.d
-        self.check_keys(msg["keys"])
+        proposal = msg.get("proposal", "delving")
+        if proposal not in ("delving", "hashcover"):
+            raise ProtocolError(f"unknown proposal {proposal}")
+        if proposal != self.node.proposal:
+            raise ProtocolError(f"proposal mismatch: peer offered {proposal}, node runs {self.node.proposal}")
+        self.check_keys(msg["keys"], proposal)
         if msg["funding_sat"] < 20_000:
             raise ProtocolError("funding too small")
+        d["proposal"] = proposal
         await self.load_keys()
         d.update(funding_sat=msg["funding_sat"], feerate=msg["feerate"], dust_limit=msg["dust_limit"],
                  local_delay=msg["to_self_delay"], remote_delay=self.node.delay, min_depth=self.node.min_depth,
-                 remote_keys=msg["keys"], local_keys=self.keys.public(),
+                 remote_keys=msg["keys"], local_keys=self.keys.public(proposal),
                  remote_rev_hashes={"0": msg["first_revocation_hash"]})
         self.save()
         await self.send({"type": "accept_channel", "to_self_delay": d["remote_delay"], "minimum_depth": d["min_depth"],
@@ -591,9 +604,8 @@ class ChannelRuntime:
         self.d["state"] = "CLOSED"
 
     def sweep_input(self, txid, vout, txout, leaf, role, top=(), sequence=SEQUENCE_RBF, cltv=0):
-        signer = self.keys.shrincs[role]
         return {"txid": txid, "vout": vout, "txout": txout, "leaf": leaf, "sequence": sequence, "top": list(top),
-                "cltv": cltv, "signer": lambda m: signer.sign(m) + bytes([SIGHASH_ALL])}
+                "cltv": cltv, "signer": lambda m: self.ch.sign_pqc(role, m)}
 
     def confirmations(self, txid):
         try:
@@ -681,6 +693,7 @@ class ChannelRuntime:
         snap = d.get("snap", {"bal": {"opener": 0, "accepter": 0}, "htlcs": []})
         return {
             "channel_id": d["channel_id"], "peer_id": d["peer_id"], "state": d["state"],
+            "proposal": d.get("proposal", "delving"),
             "is_opener": d["is_opener"], "capacity_sat": d.get("funding_sat"),
             "local_msat": snap["bal"][self.me], "remote_msat": snap["bal"][self.them],
             "htlcs": snap["htlcs"], "local_n": d.get("local_n"), "remote_n": d.get("remote_n"),
@@ -712,8 +725,9 @@ class Node:
         self.delay = args.delay
         self.min_depth = args.min_depth
         self.poll = args.poll
+        self.proposal = args.proposal
         self.pq_funding = args.pq_wallet
-        self.pq_wallet = PqWallet(self.seed, os.path.join(self.datadir, "keys"), self.rpc)
+        self.pq_wallet = PqWallet(self.seed, os.path.join(self.datadir, "keys"), self.rpc, proposal=self.proposal)
         self.peers = {}
         self.channels = {}
         self.payments = {}
@@ -750,9 +764,9 @@ class Node:
     # ---------------------------------------------------------------- control
     async def control(self, method, params):
         if method == "getinfo":
-            return {"node_id": self.node_id, "network": self.network, "peer_port": self.peer_port,
-                    "height": self.rpc.getblockcount(), "peers": list(self.peers),
-                    "channels": len(self.channels)}
+            return {"node_id": self.node_id, "network": self.network, "proposal": self.proposal,
+                    "peer_port": self.peer_port, "height": self.rpc.getblockcount(),
+                    "peers": list(self.peers), "channels": len(self.channels)}
         if method == "connect":
             host, port = params
             reader, writer = await asyncio.open_connection(host, int(port))
@@ -769,6 +783,7 @@ class Node:
                 raise ProtocolError("peer not connected")
             cid = secrets.token_hex(32)
             rt = ChannelRuntime(self, {"channel_id": cid, "peer_id": peer_id, "is_opener": True,
+                                       "proposal": self.proposal,
                                        "chan_index": self.next_index(), "state": "OPENING",
                                        "funding_sat": int(funding_sat), "feerate": self.feerate,
                                        "dust_limit": DUST_LIMIT, "remote_delay": self.delay})
@@ -908,6 +923,8 @@ def main():
     p.add_argument("--delay", type=int, default=6, help="to_self_delay we ask of the peer")
     p.add_argument("--min-depth", type=int, default=1)
     p.add_argument("--poll", type=float, default=1.0)
+    p.add_argument("--proposal", default="delving", choices=["delving", "hashcover"],
+                   help="P2MR soft-fork proposal: delving (0xc2/0xc4) or hashcover (0xc0 OP_CHECKSHRINCS*)")
     p.add_argument("--pq-wallet", action="store_true",
                    help="fund channels from the node's P2MR address and close and sweep to it, so no secp256k1 signature is used")
     args = p.parse_args()

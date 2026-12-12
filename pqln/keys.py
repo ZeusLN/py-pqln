@@ -16,9 +16,13 @@ from .fw import KEY_TYPE_SHRINCS, p521, shrincs
 STRUCTURE = bytes([1, 8])
 CAPACITY = 256
 SHRINCS_SIG_SIZE = 660
-# A signature as pushed in a PQC leaf: the SHRINCS signature and the hash type byte.
+# A signature as pushed in a Delving PQC (0xc2) leaf: SHRINCS signature + mandatory hash type byte.
 PQC_SIG_SIZE = SHRINCS_SIG_SIZE + 1
-# A P-521 signature with an explicit hash type, in the ECC leaf version.
+# A signature as pushed in a HashCover (0xc0) leaf: bare SHRINCS signature (SIGHASH_DEFAULT).
+HASHCOVER_SIG_SIZE = SHRINCS_SIG_SIZE
+HASHCOVER_CTX = b"bitcoin/tapscript"
+HASHCOVER_KEY_VERSION = 0x03
+# A P-521 signature with an explicit hash type, in the Delving ECC (0xc4) leaf version.
 ECC_SIG_SIZE = 133
 
 SHRINCS_ROLES = ("funding", "htlc", "delayed", "payment", "revocation")
@@ -78,16 +82,16 @@ class ShrincsSigner:
         """The key as it appears in a script of the PQC leaf version (type 0x01, 49 bytes)."""
         return bytes([KEY_TYPE_SHRINCS]) + self.pubkey
 
-    def sign(self, msg):
-        """A stateful SHRINCS signature of msg (no hash type byte)."""
+    def sign(self, msg, ctx=b""):
+        """A stateful SHRINCS signature of msg under ctx (no hash type byte)."""
         with self.lock:
             ctr = self.next
             if ctr >= CAPACITY:
                 raise StateExhausted(f"{self.path}: all {CAPACITY} stateful signatures used")
             self.next = ctr + 1
-            self.log.append([ctr, hashlib.sha256(msg).hexdigest()])
+            self.log.append([ctr, hashlib.sha256(ctx + msg).hexdigest()])
             self._persist()
-        sig = shrincs.shrincs_sign(msg, b"", self.seckey, ctr, None)
+        sig = shrincs.shrincs_sign(msg, ctx, self.seckey, ctr, None)
         assert isinstance(sig, bytes), sig
         assert len(sig) == SHRINCS_SIG_SIZE, len(sig)
         return sig
@@ -98,6 +102,13 @@ def verify_pqc(pqc_pubkey, msg, sig_with_ht):
     if len(pqc_pubkey) != 49 or pqc_pubkey[0] != KEY_TYPE_SHRINCS or len(sig_with_ht) < 2:
         return False
     return shrincs.shrincs_verify(msg, sig_with_ht[:-1], b"", pqc_pubkey[1:])
+
+
+def verify_hashcover(pubkey, msg, sig):
+    """Check a SIGHASH_DEFAULT signature, as pushed, for a bare 48-byte HashCover SHRINCS key."""
+    if len(pubkey) != 48 or len(sig) != HASHCOVER_SIG_SIZE:
+        return False
+    return shrincs.shrincs_verify(msg, sig, HASHCOVER_CTX, pubkey)
 
 
 class P521Key:
@@ -137,7 +148,9 @@ class ChannelKeys:
     def revocation_hash(self, n):
         return hashlib.sha256(self.per_commitment_secret(n)).digest()
 
-    def public(self):
+    def public(self, proposal="delving"):
+        if proposal == "hashcover":
+            return {role: s.pubkey.hex() for role, s in self.shrincs.items()}
         pub = {role: s.pqc_pubkey.hex() for role, s in self.shrincs.items()}
         pub.update({role: k.pubkey.hex() for role, k in self.p521.items()})
         return pub

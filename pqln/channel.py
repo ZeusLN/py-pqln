@@ -14,20 +14,31 @@ witness can hold: a stateful SHRINCS signature of a depth-8 balanced tree (660
 bytes, plus the hash type), never a stateless one (5777)."""
 import hashlib
 
-from . import scripts
+from . import scripts, scripts_hashcover
 from .fw import (
     KEY_TYPE_SHRINCS,
     LEAF_VERSION_PQC,
+    LEAF_VERSION_TAPSCRIPT,
     COutPoint,
     CTransaction,
     CTxIn,
     CTxInWitness,
     CTxOut,
     SIGHASH_ALL,
+    SIGHASH_DEFAULT,
     p2mr_control_block,
     p2mr_sighash,
 )
-from .keys import ECC_SIG_SIZE, PQC_SIG_SIZE, verify_ecc, verify_pqc
+from .keys import (
+    ECC_SIG_SIZE,
+    HASHCOVER_CTX,
+    HASHCOVER_KEY_VERSION,
+    HASHCOVER_SIG_SIZE,
+    PQC_SIG_SIZE,
+    verify_ecc,
+    verify_hashcover,
+    verify_pqc,
+)
 
 DUST_LIMIT = 546
 SEQUENCE_RBF = 0xfffffffd
@@ -38,10 +49,18 @@ def other(party):
 
 
 def key_version(leaf):
+    if leaf.version == LEAF_VERSION_TAPSCRIPT:
+        return HASHCOVER_KEY_VERSION
     return KEY_TYPE_SHRINCS if leaf.version == LEAF_VERSION_PQC else 0
 
 
+def hash_type(leaf):
+    return SIGHASH_DEFAULT if leaf.version == LEAF_VERSION_TAPSCRIPT else SIGHASH_ALL
+
+
 def dummy_sig(leaf):
+    if leaf.version == LEAF_VERSION_TAPSCRIPT:
+        return bytes(HASHCOVER_SIG_SIZE)
     return bytes(PQC_SIG_SIZE if leaf.version == LEAF_VERSION_PQC else ECC_SIG_SIZE)
 
 
@@ -60,7 +79,7 @@ def vsize_with(tx, witnesses):
 
 
 def sighash(tx, spent, i, leaf):
-    return p2mr_sighash(tx, spent, SIGHASH_ALL, i, leaf, key_version=key_version(leaf))
+    return p2mr_sighash(tx, spent, hash_type(leaf), i, leaf, key_version=key_version(leaf))
 
 
 def bip69_key(out):
@@ -71,8 +90,20 @@ class Channel:
     def __init__(self, d, keys):
         self.d = d
         self.keys = keys
+        self.proposal = d.get("proposal", "delving")
+        self.scripts = scripts_hashcover if self.proposal == "hashcover" else scripts
         self.me = "opener" if d["is_opener"] else "accepter"
         self.them = other(self.me)
+
+    def sign_pqc(self, role, msg):
+        if self.proposal == "hashcover":
+            return self.keys.shrincs[role].sign(msg, ctx=HASHCOVER_CTX)
+        return self.keys.shrincs[role].sign(msg) + bytes([SIGHASH_ALL])
+
+    def verify_remote_pqc(self, role, msg, sig):
+        if self.proposal == "hashcover":
+            return verify_hashcover(self.pub("remote", role), msg, sig)
+        return verify_pqc(self.pub("remote", role), msg, sig)
 
     # ---- keys ----
     def pub(self, side, role):
@@ -87,8 +118,10 @@ class Channel:
 
     # ---- funding ----
     def funding_info(self):
-        return scripts.funding_tree(self.pub("local", "funding"), self.pub("remote", "funding"),
-                                    self.pub("local", "funding_ecc"), self.pub("remote", "funding_ecc"))
+        if self.proposal == "hashcover":
+            return self.scripts.funding_tree(self.pub("local", "funding"), self.pub("remote", "funding"))
+        return self.scripts.funding_tree(self.pub("local", "funding"), self.pub("remote", "funding"),
+                                         self.pub("local", "funding_ecc"), self.pub("remote", "funding_ecc"))
 
     def funding_txout(self):
         return CTxOut(self.d["funding_sat"], self.funding_info().scriptPubKey)
@@ -97,7 +130,7 @@ class Channel:
         return COutPoint(int(self.d["funding_txid"], 16), self.d["funding_vout"])
 
     def local_first(self):
-        return scripts.funding_order(self.pub("local", "funding"), self.pub("remote", "funding"))
+        return self.scripts.funding_order(self.pub("local", "funding"), self.pub("remote", "funding"))
 
     def funding_witness(self, local_sig, remote_sig):
         """The stack for `<k1> CHECKSIGVERIFY <k2> CHECKSIG`: k2's signature, then k1's."""
@@ -120,15 +153,20 @@ class Channel:
         cp_side = "remote" if holder == "local" else "local"
         ph = bytes.fromhex(h["payment_hash"])
         if h["offerer"] == hp:
-            return scripts.offered_htlc_tree(ph, self.pub(holder, "htlc"), self.pub(cp_side, "htlc"),
-                                             rev_hash, self.pub(cp_side, "revocation"))
-        return scripts.received_htlc_tree(ph, h["cltv_expiry"], self.pub(holder, "htlc"), self.pub(cp_side, "htlc"),
-                                          rev_hash, self.pub(cp_side, "revocation"))
+            return self.scripts.offered_htlc_tree(ph, self.pub(holder, "htlc"), self.pub(cp_side, "htlc"),
+                                                  rev_hash, self.pub(cp_side, "revocation"))
+        return self.scripts.received_htlc_tree(ph, h["cltv_expiry"], self.pub(holder, "htlc"), self.pub(cp_side, "htlc"),
+                                               rev_hash, self.pub(cp_side, "revocation"))
 
     def delayed_tree(self, holder, rev_hash):
         cp_side = "remote" if holder == "local" else "local"
-        return scripts.to_local_tree(self.pub(holder, "delayed"), self.delay_of(holder), rev_hash,
-                                     self.pub(cp_side, "revocation"))
+        return self.scripts.to_local_tree(self.pub(holder, "delayed"), self.delay_of(holder), rev_hash,
+                                          self.pub(cp_side, "revocation"))
+
+    def remote_tree(self, cp_side):
+        if self.proposal == "hashcover":
+            return self.scripts.to_remote_tree(self.pub(cp_side, "payment"))
+        return self.scripts.to_remote_tree(self.pub(cp_side, "payment"), self.pub(cp_side, "payment_ecc"))
 
     def htlc_tx_fee(self, holder, h, rev_hash):
         hp = self.me if holder == "local" else self.them
@@ -155,7 +193,7 @@ class Channel:
             outs.append({"kind": "htlc", "htlc": h, "amount": amount, "cltv": h["cltv_expiry"],
                          "tree": self.htlc_tree(holder, h, rev_hash)})
         local_tree = self.delayed_tree(holder, rev_hash)
-        remote_tree = scripts.to_remote_tree(self.pub(cp_side, "payment"), self.pub(cp_side, "payment_ecc"))
+        remote_tree = self.remote_tree(cp_side)
 
         tx = CTransaction()
         tx.version = 2
@@ -210,22 +248,22 @@ class Channel:
         """Our signatures for the counterparty's commitment n: one of the funding
         input, one of each HTLC transaction."""
         tx, outs = self.commitment("remote", n, snap, rev_hash)
-        sig = self.keys.shrincs["funding"].sign(self.commitment_sighash(tx)) + bytes([SIGHASH_ALL])
+        sig = self.sign_pqc("funding", self.commitment_sighash(tx))
         htlc_sigs = {}
         for hid, htx in sorted(self.htlc_txs("remote", tx, outs, rev_hash).items()):
-            htlc_sigs[str(hid)] = (self.keys.shrincs["htlc"].sign(self.htlc_sighash(htx)) + bytes([SIGHASH_ALL])).hex()
+            htlc_sigs[str(hid)] = self.sign_pqc("htlc", self.htlc_sighash(htx)).hex()
         return tx, sig, htlc_sigs
 
     def verify_local_commitment(self, n, snap, sig, htlc_sigs):
         rev_hash = self.keys.revocation_hash(n)
         tx, outs = self.commitment("local", n, snap, rev_hash)
-        if not verify_pqc(self.pub("remote", "funding"), self.commitment_sighash(tx), sig):
+        if not self.verify_remote_pqc("funding", self.commitment_sighash(tx), sig):
             raise ValueError(f"bad signature for our commitment {n}")
         htxs = self.htlc_txs("local", tx, outs, rev_hash)
         if set(map(int, htlc_sigs)) != set(htxs):
             raise ValueError("HTLC signatures do not match the HTLC outputs")
         for hid, htx in htxs.items():
-            if not verify_pqc(self.pub("remote", "htlc"), self.htlc_sighash(htx), bytes.fromhex(htlc_sigs[str(hid)])):
+            if not self.verify_remote_pqc("htlc", self.htlc_sighash(htx), bytes.fromhex(htlc_sigs[str(hid)])):
                 raise ValueError(f"bad signature for the HTLC transaction of HTLC {hid}")
         return tx
 
@@ -234,14 +272,14 @@ class Channel:
         a SHRINCS signature, so call only to broadcast."""
         rev_hash = self.keys.revocation_hash(lc["n"])
         tx, outs = self.commitment("local", lc["n"], lc["snap"], rev_hash)
-        local_sig = self.keys.shrincs["funding"].sign(self.commitment_sighash(tx)) + bytes([SIGHASH_ALL])
+        local_sig = self.sign_pqc("funding", self.commitment_sighash(tx))
         set_witness(tx, 0, self.funding_witness(local_sig, bytes.fromhex(lc["sig"])), self.funding_info().leaves["pqc"])
         return tx, outs
 
     def signed_htlc_tx(self, lc, htx, preimage=None):
         """Our HTLC transaction with the counterparty's stored signature and ours."""
         remote_sig = bytes.fromhex(lc["htlc_sigs"][str(htx["htlc"]["id"])])
-        local_sig = self.keys.shrincs["htlc"].sign(self.htlc_sighash(htx)) + bytes([SIGHASH_ALL])
+        local_sig = self.sign_pqc("htlc", self.htlc_sighash(htx))
         # timeout: <holder> CHECKSIGVERIFY <remote> CHECKSIG; success: ... preimage on top.
         stack = [remote_sig, local_sig] + ([] if htx["offered"] else [preimage])
         tx = CTransaction(htx["tx"])
@@ -274,14 +312,14 @@ class Channel:
         leaf = self.funding_info().leaves[leaf_name]
         m = sighash(tx, [self.funding_txout()], 0, leaf)
         if leaf_name == "pqc":
-            return self.keys.shrincs["funding"].sign(m) + bytes([SIGHASH_ALL])
+            return self.sign_pqc("funding", m)
         return self.keys.p521["funding_ecc"].sign(m) + bytes([SIGHASH_ALL])
 
     def closing_verify(self, tx, leaf_name, sig):
         leaf = self.funding_info().leaves[leaf_name]
         m = sighash(tx, [self.funding_txout()], 0, leaf)
         if leaf_name == "pqc":
-            return verify_pqc(self.pub("remote", "funding"), m, sig)
+            return self.verify_remote_pqc("funding", m, sig)
         return verify_ecc(self.pub("remote", "funding_ecc"), m, sig)
 
 

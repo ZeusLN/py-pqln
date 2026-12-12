@@ -1,7 +1,9 @@
-"""P2MR script trees of a channel.
+"""P2MR script trees of a Delving-proposal channel (leaf versions 0xc2 and 0xc4).
 
-Every tree has two leaves or more: a P2MR tree of one leaf is valid to spend
-without running its script, so anyone could take it. `tree()` refuses to build one.
+Every tree here has two leaves or more: a P2MR tree of one leaf of version 0xc2
+or 0xc4 is valid to spend without running its script, so anyone could take it.
+`tree()` refuses to build one. (For HashCover 0xc0 tapscript leaves, see
+`scripts_hashcover.py`.)
 
 Keys in PQC leaves (0xc2) are 49-byte SHRINCS keys. SHRINCS keys cannot be
 tweaked, so revocation does not use BOLT 3 revocation keys: a revocable output has

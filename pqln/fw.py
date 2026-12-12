@@ -29,8 +29,12 @@ from test_framework.p2mr import (  # noqa: E402,F401
 )
 from test_framework.script import (  # noqa: E402,F401
     CScript,
+    LEAF_VERSION_TAPSCRIPT,
     OP_CHECKLOCKTIMEVERIFY,
     OP_CHECKSEQUENCEVERIFY,
+    OP_CHECKSHRINCS,
+    OP_CHECKSHRINCSADD,
+    OP_CHECKSHRINCSVERIFY,
     OP_CHECKSIG,
     OP_CHECKSIGVERIFY,
     OP_DROP,
@@ -38,4 +42,5 @@ from test_framework.script import (  # noqa: E402,F401
     OP_SHA256,
     OP_SIZE,
     SIGHASH_ALL,
+    SIGHASH_DEFAULT,
 )
