@@ -31,11 +31,11 @@ SHRINCS_STATELESS_SIG_SIZE = 5777
 PQC_SIG_SIZE = SHRINCS_SIG_SIZE + 1
 PQC_HYBRID_03_SIG_SIZE = 132 + SHRINCS_SIG_SIZE + 1
 PQC_HYBRID_07_SIG_SIZE = 64 + 132 + SHRINCS_SIG_SIZE + 1
-# A signature as pushed in a HashCover (0xc0) leaf: bare SHRINCS signature (SIGHASH_DEFAULT).
+# A signature as pushed in a Hashcover (0xc0) leaf: bare SHRINCS signature (SIGHASH_DEFAULT).
 HASHCOVER_SIG_SIZE = SHRINCS_SIG_SIZE
 HASHCOVER_CTX = b"bitcoin/tapscript"
 HASHCOVER_KEY_VERSION = 0x03
-# BIP 340 Schnorr signature (SIGHASH_DEFAULT) for HashCover secp256k1 script hybrids.
+# BIP 340 Schnorr signature (SIGHASH_DEFAULT) for Hashcover secp256k1 script hybrids.
 SECP_SIG_SIZE = 64
 # A P-521 signature with an explicit hash type, in the Dual-Leaf P2MR ECC (0xc4) leaf version.
 ECC_SIG_SIZE = 133
@@ -148,7 +148,7 @@ def verify_dual_leaf_0x07(pqc_pubkey, msg, sig_with_ht):
 
 
 def verify_hashcover(pubkey, msg, sig):
-    """Check a SIGHASH_DEFAULT signature, as pushed, for a bare 48-byte HashCover SHRINCS key."""
+    """Check a SIGHASH_DEFAULT signature, as pushed, for a bare 48-byte Hashcover SHRINCS key."""
     if len(pubkey) != 48 or len(sig) not in (HASHCOVER_SIG_SIZE, SHRINCS_STATELESS_SIG_SIZE):
         return False
     return shrincs.shrincs_verify(msg, sig, HASHCOVER_CTX, pubkey)
@@ -172,7 +172,7 @@ def verify_secp(pubkey, msg, sig):
 
 
 def verify_hashcover_hybrid(shrincs_pub, secp_pub, msg_shrincs, msg_secp, packed_sig):
-    """Check a packed HashCover hybrid signature: secp_sig (64 B) || shrincs_sig."""
+    """Check a packed Hashcover hybrid signature: secp_sig (64 B) || shrincs_sig."""
     if len(packed_sig) < SECP_SIG_SIZE + 2:
         return False
     return (verify_secp(secp_pub, msg_secp, packed_sig[:SECP_SIG_SIZE])

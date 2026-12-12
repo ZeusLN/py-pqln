@@ -1,6 +1,6 @@
-# 2026-12-12: HashCover (`0xc0` `OP_CHECKSHRINCS*`) on SHRINCSnet
+# 2026-12-12: Hashcover (`0xc0` `OP_CHECKSHRINCS*`) on SHRINCSnet
 
-- **Proposal:** HashCover (`--proposal hashcover`, active from height 1850)
+- **Proposal:** Hashcover (`--proposal hashcover`, active from height 1850)
 - **Node:** `shrincsnet/bitcoin-dev` branch `26-12-08-p2mr-shrincs-p521` at commit `52785a9`
 - **Scripts:** [pqln/scripts_hashcover.py](../pqln/scripts_hashcover.py) (P2MR `0xc0` BIP 342 tapscript with `OP_CHECKSHRINCS` / `OP_CHECKSHRINCSVERIFY`, bare 48 B SHRINCS keys, `key_version = 0x03`, context `"bitcoin/tapscript"`, 660 B `SIGHASH_DEFAULT` signatures, single-leaf `0xc0` trees with 1-byte control block `0xc1`)
 - **Runner:** [tools/live_hashcover.py](../tools/live_hashcover.py)
@@ -57,7 +57,7 @@ Bob broadcast revoked commitment 2; Alice detected the breach and swept both out
 
 ## Observed Size Comparison on Live Chain
 
-| Transaction | Dual-Leaf `0xc2` (2026-12-09) | HashCover `0xc0` (2026-12-12) | Delta |
+| Transaction | Dual-Leaf `0xc2` (2026-12-09) | Hashcover `0xc0` (2026-12-12) | Delta |
 |---|---:|---:|---:|
 | P2MR-funded channel open (1 in, 2 out) | 326 vB | 317 vB | -9 vB |
 | Commitment (2 balance outputs) | 504 vB | 495 vB | -9 vB |

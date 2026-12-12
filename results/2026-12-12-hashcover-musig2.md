@@ -1,6 +1,6 @@
-# 2026-12-12: HashCover MuSig2 + SHRINCS (`0xc0`) and Live HTLCs on SHRINCSnet
+# 2026-12-12: Hashcover MuSig2 + SHRINCS (`0xc0`) and Live HTLCs on SHRINCSnet
 
-- **Proposal:** HashCover MuSig2 + SHRINCS hybrid (`--proposal hashcover-musig2`, active from height 1850)
+- **Proposal:** Hashcover MuSig2 + SHRINCS hybrid (`--proposal hashcover-musig2`, active from height 1850)
 - **Node:** `shrincsnet/bitcoin-dev` branch `26-12-08-p2mr-shrincs-p521` at commit `52785a9`
 - **Scripts:** [pqln/scripts_hashcover_musig2.py](../pqln/scripts_hashcover_musig2.py) and [pqln/musig2.py](../pqln/musig2.py) (BIP 327 MuSig2 over secp256k1 aggregating 2-of-2 spends to one 32 B x-only key and one 64 B Schnorr signature alongside two 660 B SHRINCS signatures, saving 25 vB per 2-of-2 spend vs. non-MuSig2 hybrid)
 - **Runner:** [tools/live_advanced.py](../tools/live_advanced.py) (`--delay 2`, `--pq-wallet`)

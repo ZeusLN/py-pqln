@@ -1,11 +1,11 @@
-"""P2MR script trees of a HashCover channel (leaf version 0xc0, OP_CHECKSHRINCS*).
+"""P2MR script trees of a Hashcover channel (leaf version 0xc0, OP_CHECKSHRINCS*).
 
-Under HashCover (BIP 360 0.13.0 + bip-checkshrincs), P2MR leaves of version 0xc0
+Under Hashcover (BIP 360 0.13.0 + bip-checkshrincs), P2MR leaves of version 0xc0
 run BIP 342 tapscript at every tree depth, including single-leaf trees (m = 0,
 1-byte control block 0xc1). Keys are bare 48-byte SHRINCS public keys checked by
 OP_CHECKSHRINCS / OP_CHECKSHRINCSVERIFY.
 
-Unlike Dual-Leaf P2MR, HashCover has no Tripwire and no P-521 leaf version.
+Unlike Dual-Leaf P2MR, Hashcover has no Tripwire and no P-521 leaf version.
 Single-leaf outputs (funding, to_remote, and the node's P2MR wallet) therefore
 have no elliptic-curve spend path and save a 32-byte Merkle sibling on every spend.
 
@@ -27,7 +27,7 @@ from .fw import (
 
 
 def tree(leaves):
-    """A HashCover P2MR tree of 0xc0 tapscript leaves (single-leaf trees allowed)."""
+    """A Hashcover P2MR tree of 0xc0 tapscript leaves (single-leaf trees allowed)."""
     info = p2mr_construct(leaves)
     assert len(info.leaves) >= 1
     for leaf in info.leaves.values():

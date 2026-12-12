@@ -8,10 +8,10 @@ not interoperate with any BOLT implementation.
 
 Scripts for each mode live in separate modules:
 [pqln/scripts.py](../pqln/scripts.py) (Dual-Leaf P2MR `0xc2`/`0xc4` for `0x01`, `0x03`, `0x07`),
-[pqln/scripts_hashcover.py](../pqln/scripts_hashcover.py) (HashCover `0xc0` SHRINCS alone),
-[pqln/scripts_hashcover_hybrid.py](../pqln/scripts_hashcover_hybrid.py) (HashCover `0xc0`
+[pqln/scripts_hashcover.py](../pqln/scripts_hashcover.py) (Hashcover `0xc0` SHRINCS alone),
+[pqln/scripts_hashcover_hybrid.py](../pqln/scripts_hashcover_hybrid.py) (Hashcover `0xc0`
 SHRINCS + secp256k1 script hybrid), and
-[pqln/scripts_hashcover_musig2.py](../pqln/scripts_hashcover_musig2.py) (HashCover `0xc0`
+[pqln/scripts_hashcover_musig2.py](../pqln/scripts_hashcover_musig2.py) (Hashcover `0xc0`
 BIP 327 MuSig2 + SHRINCS hybrid, aggregating 2-of-2 secp256k1 keys via
 [pqln/musig2.py](../pqln/musig2.py)).
 
@@ -35,12 +35,12 @@ Commitments and HTLC transactions are signed only through PQC leaves, so a unila
 valid after the Tripwire disables the ECC leaf version. The ECC leaves give a cheaper cooperative
 close and `to_remote` sweep while P-521 is allowed, making those paths as strong as P-521.
 
-### HashCover (`pqln/scripts_hashcover.py`)
+### Hashcover (`pqln/scripts_hashcover.py`)
 
-Under HashCover (BIP 360 0.13.0 + `bip-checkshrincs`), P2MR leaves of version `0xc0` execute BIP
+Under Hashcover (BIP 360 0.13.0 + `bip-checkshrincs`), P2MR leaves of version `0xc0` execute BIP
 342 tapscript at every depth, including single-leaf trees (1-byte control block `0xc1`). Keys are
 bare 48-byte SHRINCS public keys checked by `OP_CHECKSHRINCS` / `OP_CHECKSHRINCSVERIFY`. Because
-HashCover has no Tripwire, `funding`, `to_remote`, and the P2MR wallet omit any ECC-only spend
+Hashcover has no Tripwire, `funding`, `to_remote`, and the P2MR wallet omit any ECC-only spend
 leaf and use single-leaf `0xc0` trees instead.
 
 | Output | Leaves (all version `0xc0`) |
@@ -54,14 +54,14 @@ leaf and use single-leaf `0xc0` trees instead.
 
 ## Signature Schemes
 
-| Where | Dual-Leaf P2MR (`--proposal dual-leaf`) | HashCover (`--proposal hashcover`) |
+| Where | Dual-Leaf P2MR (`--proposal dual-leaf`) | Hashcover (`--proposal hashcover`) |
 |---|---|---|
 | Funding 2-of-2, commitments, HTLCs, `to_local`, revocations, PQC sweeps | SHRINCS alone, `0xc2` key type `0x01` (49 B key), empty context, `key_version` `0x01`, mandatory hash type byte: **661 B** | SHRINCS alone, `0xc0` bare key (48 B key), context `"bitcoin/tapscript"`, `key_version` `0x03`, `SIGHASH_DEFAULT` (no hash type byte): **660 B** |
 | Optional ECC cooperative / `to_remote` leaf | P-521 alone (`0xc4`), 66 B key, 132-133 B sig (disabled by Tripwire) | Not included (no Tripwire; an ECC-only leaf would weaken quantum security) |
 | Funding transaction inputs | With `--pq-wallet`: 2-leaf `0xc2`/`0xc4` P2MR wallet, signed via `0xc2`. Without it: Core P2TR wallet (64 B secp256k1) | With `--pq-wallet`: single-leaf `0xc0` P2MR wallet (control block `0xc1`). Without it: Core P2TR wallet |
 
 Hybrid keys (`0x03`/`0x07` in Dual-Leaf P2MR; `<secp> CHECKSIGVERIFY <shrincs> CHECKSHRINCS` in
-HashCover) are analyzed in [hybrid-keys.md](hybrid-keys.md),
+Hashcover) are analyzed in [hybrid-keys.md](hybrid-keys.md),
 [proposals-and-curves.md](proposals-and-curves.md), and [signature-sizes.md](signature-sizes.md).
 
 ## Funding
@@ -101,7 +101,7 @@ monotonically and never sign two versions of one state. The counter fits that pe
 
 In default (v2) mode, commitment and HTLC transaction fees are fixed when they are signed, sized
 for balanced depth-8 SHRINCS signatures (661 B in Dual-Leaf `0x01`, 793 B in `0x03`, 857 B in
-`0x07`, 660 B in HashCover).
+`0x07`, 660 B in Hashcover).
 
 With `--truc`, commitments are **zero-fee BIP 431 TRUC (v3)** transactions carrying a 0-sat
 Pay-to-Anchor (`51024e73`) output. On force close or breach, the broadcaster builds a v3 CPFP

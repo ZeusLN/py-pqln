@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""End-to-end test on a HashCover + P2MR regtest for SHRINCS + secp256k1 hybrid channels.
+"""End-to-end test on a Hashcover + P2MR regtest for SHRINCS + secp256k1 hybrid channels.
 
-Every channel spend uses HashCover P2MR leaves (version 0xc0) combining BIP 340
+Every channel spend uses Hashcover P2MR leaves (version 0xc0) combining BIP 340
 secp256k1 Schnorr (OP_CHECKSIGVERIFY, key_version 0x00, 64 B sig) and SHRINCS
 (OP_CHECKSHRINCS / OP_CHECKSHRINCSVERIFY, key_version 0x03, 660 B sig), with
 single-leaf 0xc0 trees (1-byte control block 0xc1) for funding, to_remote, and
@@ -104,7 +104,7 @@ def main():
                 miner.sendtoaddress(paddr, 1)
             mine(1)
             wait_for(lambda: A("pqaddress")["balance_sat"] == 400_000_000, "P2MR wallet funded")
-            print(f"alice's HashCover hybrid P2MR wallet {paddr}: {A('pqaddress')['balance_sat']} sat")
+            print(f"alice's Hashcover hybrid P2MR wallet {paddr}: {A('pqaddress')['balance_sat']} sat")
         A("connect", "127.0.0.1", NODES["bob"][0])
 
         def chan(ctl_fn, cid):
@@ -160,7 +160,7 @@ def main():
             return _try(lambda: tx_of(txid).get("confirmations", 0) > 0)
 
         # ---- 1: cooperative close through single-leaf 0xc0 hybrid funding output
-        print("scenario 1: open, pay both ways, cooperative close (HashCover 0xc0 SHRINCS+secp256k1)")
+        print("scenario 1: open, pay both ways, cooperative close (Hashcover 0xc0 SHRINCS+secp256k1)")
         cid = open_channel(1_000_000)
         pay(A, B, 200_000_000)
         pay(B, A, 50_000_000)
@@ -180,7 +180,7 @@ def main():
         wait_for(lambda: chan(A, cid)["state"] == "CLOSED" and chan(B, cid)["state"] == "CLOSED", "CLOSED")
 
         # ---- 2: force close, both sweep
-        print("scenario 2: open, pay, force close (HashCover 0xc0 SHRINCS+secp256k1)")
+        print("scenario 2: open, pay, force close (Hashcover 0xc0 SHRINCS+secp256k1)")
         cid = open_channel(500_000)
         pay(A, B, 120_000_000)
         fc = A("forceclose", cid)
@@ -200,7 +200,7 @@ def main():
         assert round(tx_of(bob_sweep)["vout"][0]["value"] * 1e8) > 119_000
 
         # ---- 3: breach
-        print("scenario 3: open, pay both ways, bob broadcasts a revoked commitment (HashCover 0xc0 SHRINCS+secp256k1)")
+        print("scenario 3: open, pay both ways, bob broadcasts a revoked commitment (Hashcover 0xc0 SHRINCS+secp256k1)")
         cid = open_channel(800_000)
         pay(A, B, 300_000_000)
         pay(B, A, 100_000_000)
@@ -218,7 +218,7 @@ def main():
         check_hybrid(penalty, signers=1)
 
         # ---- 4: HTLC-success transaction on chain
-        print("scenario 4: held HTLC, payee force closes, HTLC-success transaction (HashCover 0xc0 SHRINCS+secp256k1)")
+        print("scenario 4: held HTLC, payee force closes, HTLC-success transaction (Hashcover 0xc0 SHRINCS+secp256k1)")
         cid = open_channel(600_000)
         inv = B("invoice", 250_000_000, "hold")["invoice"]
         A("payasync", inv)

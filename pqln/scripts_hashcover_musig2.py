@@ -1,4 +1,4 @@
-"""P2MR script trees of a HashCover MuSig2 + SHRINCS hybrid channel (leaf version 0xc0).
+"""P2MR script trees of a Hashcover MuSig2 + SHRINCS hybrid channel (leaf version 0xc0).
 
 - 2-of-2 leaves (funding, offered HTLC timeout, received HTLC success):
   `<agg_secp_32> OP_CHECKSIGVERIFY <k1_shrincs_48> OP_CHECKSHRINCSVERIFY <k2_shrincs_48> OP_CHECKSHRINCS`

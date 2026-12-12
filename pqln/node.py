@@ -189,11 +189,11 @@ class ChannelRuntime:
             for role in ("funding", "htlc", "delayed", "payment", "revocation"):
                 k = bytes.fromhex(keys[role])
                 if len(k) != 48:
-                    raise ProtocolError(f"bad HashCover SHRINCS {role} key")
+                    raise ProtocolError(f"bad Hashcover SHRINCS {role} key")
                 if proposal in ("hashcover-hybrid", "hashcover-musig2"):
                     sk = bytes.fromhex(keys[f"{role}_secp"])
                     if len(sk) != secp_len:
-                        raise ProtocolError(f"bad HashCover secp256k1 {role}_secp key")
+                        raise ProtocolError(f"bad Hashcover secp256k1 {role}_secp key")
             return
         expected = {
             "dual-leaf": (49, KEY_TYPE_SHRINCS),

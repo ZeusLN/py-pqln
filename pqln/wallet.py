@@ -1,8 +1,8 @@
 """A one-address P2MR wallet, so channels can be funded and CPFP-bumped with P2MR coins.
 
 - Dual-Leaf P2MR (0x01 / 0x03 / 0x07): 2-leaf P2MR tree (0xc2 PQC leaf + 0xc4 P-521 leaf).
-- HashCover: single-leaf 0xc0 P2MR tree: `<SHRINCS_48> OP_CHECKSHRINCS` (ctrl = 0xc1).
-- HashCover hybrid / MuSig2: single-leaf 0xc0 P2MR tree:
+- Hashcover: single-leaf 0xc0 P2MR tree: `<SHRINCS_48> OP_CHECKSHRINCS` (ctrl = 0xc1).
+- Hashcover hybrid / MuSig2: single-leaf 0xc0 P2MR tree:
   `<secp_32> OP_CHECKSIGVERIFY <SHRINCS_48> OP_CHECKSHRINCS` (ctrl = 0xc1).
 
 Coins are found with bitcoind's `scantxoutset`, so only confirmed coins count.

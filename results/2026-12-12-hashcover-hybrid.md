@@ -1,6 +1,6 @@
-# 2026-12-12: HashCover `SHRINCS + secp256k1` Hybrid (`0xc0`) on SHRINCSnet
+# 2026-12-12: Hashcover `SHRINCS + secp256k1` Hybrid (`0xc0`) on SHRINCSnet
 
-- **Proposal:** HashCover script hybrid (`--proposal hashcover-hybrid`, active from height 1850)
+- **Proposal:** Hashcover script hybrid (`--proposal hashcover-hybrid`, active from height 1850)
 - **Node:** `shrincsnet/bitcoin-dev` branch `26-12-08-p2mr-shrincs-p521` at commit `52785a9`
 - **Scripts:** [pqln/scripts_hashcover_hybrid.py](../pqln/scripts_hashcover_hybrid.py) (P2MR `0xc0` BIP 342 tapscript combining `OP_CHECKSIGVERIFY` with 32 B secp256k1 x-only keys, `key_version = 0x00`, 64 B BIP 340 sigs AND `OP_CHECKSHRINCS*` with 48 B SHRINCS keys, `key_version = 0x03`, context `"bitcoin/tapscript"`, 660 B `SIGHASH_DEFAULT` sigs; single-leaf `0xc0` trees with 1-byte control block `0xc1`)
 - **Runner:** [tools/live_hashcover_hybrid.py](../tools/live_hashcover_hybrid.py)
@@ -22,7 +22,7 @@ Paid both ways off-chain (`n = 4` commitment updates) and left open on SHRINCSne
 ## 2. Cooperative Close (0.02 sBTC)
 
 Paid both ways off-chain, then closed cooperatively through the single-leaf `0xc0` 2-of-2
-hybrid funding output (`545 vB`, +50 vB over HashCover SHRINCS alone and 107 vB smaller than
+hybrid funding output (`545 vB`, +50 vB over Hashcover SHRINCS alone and 107 vB smaller than
 Dual-Leaf `0x07`).
 
 | Step | Height | Size | Witness | Txid |
@@ -58,7 +58,7 @@ sat in `569 vB` (107 vB smaller than Dual-Leaf `0x07`'s `676 vB`).
 
 ## Observed Size Comparison on Live Chain
 
-| Transaction | Dual-Leaf `0xc2` SHRINCS | HashCover `0xc0` SHRINCS | HashCover `0xc0` SHRINCS + secp256k1 |
+| Transaction | Dual-Leaf `0xc2` SHRINCS | Hashcover `0xc0` SHRINCS | Hashcover `0xc0` SHRINCS + secp256k1 |
 |---|---:|---:|---:|
 | P2MR-funded channel open (1 in, 2 out) | 326 vB | 317 vB | 342 vB |
 | Commitment (2 balance outputs) | 504 vB | 495 vB | 545 vB |

@@ -2,7 +2,7 @@
 
 Every tree here has two leaves or more: a P2MR tree of one leaf of version 0xc2
 or 0xc4 is valid to spend without running its script, so anyone could take it.
-`tree()` refuses to build one. (For HashCover 0xc0 tapscript leaves, see
+`tree()` refuses to build one. (For Hashcover 0xc0 tapscript leaves, see
 `scripts_hashcover.py`.)
 
 Keys in PQC leaves (0xc2) are 49-byte SHRINCS keys. SHRINCS keys cannot be

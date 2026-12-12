@@ -19,13 +19,13 @@ All on-chain transaction sizes below are measured from real `CTransaction` objec
 | Dual-Leaf P2MR (`0xc2`) | `0x01` SHRINCS alone (depth-8) | 49 B (1 + 48) | 660 B | **661 B** | **Mandatory (+1 B)** |
 | Dual-Leaf P2MR (`0xc2`) | `0x03` SHRINCS + P-521 (depth-8) | 115 B (1 + 48 + 66) | 792 B (132 + 660) | **793 B** | **Mandatory (+1 B)** |
 | Dual-Leaf P2MR (`0xc2`) | `0x07` SHRINCS + P-521 + secp256k1 (depth-8) | 147 B (1 + 48 + 66 + 32) | 856 B (64 + 132 + 660) | **857 B** | **Mandatory (+1 B)** |
-| HashCover P2MR (`0xc0`) / P2TR (`v1`) | SHRINCS alone (depth-8) | 48 B (bare) | 660 B | **660 B** (661 B explicit) | Optional (`SIGHASH_DEFAULT` = 660 B) |
-| HashCover P2MR (`0xc0`) / P2TR (`v1`) | SHRINCS + secp256k1 (script hybrid) | 80 B (32 + 48) | 724 B (64 + 660) | **724 B** (2 stack items) | Optional on both |
-| HashCover P2MR (`0xc0`) | SHRINCS + secp256k1 MuSig2 (2-of-2) | 32 B agg + 2 x 48 B | 660 B + 32 B partial / party | **1,384 B total** (64 + 2 x 660) | Optional on both |
+| Hashcover P2MR (`0xc0`) / P2TR (`v1`) | SHRINCS alone (depth-8) | 48 B (bare) | 660 B | **660 B** (661 B explicit) | Optional (`SIGHASH_DEFAULT` = 660 B) |
+| Hashcover P2MR (`0xc0`) / P2TR (`v1`) | SHRINCS + secp256k1 (script hybrid) | 80 B (32 + 48) | 724 B (64 + 660) | **724 B** (2 stack items) | Optional on both |
+| Hashcover P2MR (`0xc0`) | SHRINCS + secp256k1 MuSig2 (2-of-2) | 32 B agg + 2 x 48 B | 660 B + 32 B partial / party | **1,384 B total** (64 + 2 x 660) | Optional on both |
 
 Notes on hybrid concatenation:
 - **Dual-Leaf `0xc2` (`0x03`, `0x07`) and `0xc4` (98 B):** Chained single witness item, weakest first (`secp256k1 || P-521 || SHRINCS || hash_type`). Each stronger scheme signs the sighash concatenated with all prior signature parts.
-- **HashCover `0xc0`:** Composed in tapscript as separate stack items (`<secp> OP_CHECKSIGVERIFY <shrincs> OP_CHECKSHRINCS`). Each opcode verifies independently against its own BIP 342 sighash (`key_version = 0x00` for secp256k1, `0x03` with context `"bitcoin/tapscript"` for SHRINCS).
+- **Hashcover `0xc0`:** Composed in tapscript as separate stack items (`<secp> OP_CHECKSIGVERIFY <shrincs> OP_CHECKSHRINCS`). Each opcode verifies independently against its own BIP 342 sighash (`key_version = 0x00` for secp256k1, `0x03` with context `"bitcoin/tapscript"` for SHRINCS).
 
 ## 2. SHRINCS Signature Size Formula and Tree Shapes
 
@@ -56,7 +56,7 @@ SHRINCS supports two FXMSS shapes in `shrincs_keygen(seed, bytes([shape, depth])
 1. **Balanced (`shape = 1`, `1 <= depth <= 64`):** `2^depth` leaves, **all at the exact same depth `D = depth`**. Every stateful signature has the exact same byte length, which keeps Lightning commitment fees deterministic. Key generation hashes all `2^depth` leaves up front (`O(2^depth)`).
 2. **Unbalanced (`shape = 0`, `1 <= depth <= 255`):** `depth + 1` leaves (`counters 0..depth`). Counter `c < depth` sits at `D = c + 1` (growing by 16 bytes per counter, plus 1 index byte every 8 levels up to `D = 64`), and the final counter `c = depth` shares `D = depth` with `c = depth - 1`. Key generation is `O(depth)`, so early signatures are minimal while later ones grow steeply.
 
-| Tree / Counter | Capacity (stateful) | Leaf depth `D` | Raw SHRINCS Sig | Dual-Leaf `0xc2` (`+1 B`) | HashCover `0xc0` (default) |
+| Tree / Counter | Capacity (stateful) | Leaf depth `D` | Raw SHRINCS Sig | Dual-Leaf `0xc2` (`+1 B`) | Hashcover `0xc0` (default) |
 |---|---:|---:|---:|---:|---:|
 | Unbalanced `d=64`, ctr 0 | 65 (BDK default) | 1 | 548 B | 549 B | 548 B |
 | Balanced `d=4` | 16 | 4 | 596 B | 597 B | 596 B |
@@ -86,7 +86,7 @@ Because signatures, leaf scripts, and control blocks live in the SegWit witness,
 | P-521 + secp256k1 (`0xc4`, 196 B) | 197 B | 49.25 vB | 98.5 vB |
 | SHRINCS min stateful (548 B) | 551 B | 137.75 vB | 275.5 vB |
 | SHRINCS depth-8 (660 B / 661 B) | 663 B / 664 B | 165.75 / 166.0 vB | 331.5 / 332.0 vB |
-| HashCover SHRINCS + secp256k1 (724 B) | 728 B | 182.0 vB | 364.0 vB (347.75 vB w/ MuSig2) |
+| Hashcover SHRINCS + secp256k1 (724 B) | 728 B | 182.0 vB | 364.0 vB (347.75 vB w/ MuSig2) |
 | Dual-Leaf `0x03` SHRINCS + P-521 (793 B) | 796 B | 199.0 vB | 398.0 vB |
 | Dual-Leaf `0x07` SHRINCS + P-521 + secp256k1 (857 B) | 860 B | 215.0 vB | 430.0 vB |
 | SHRINCS unbalanced ctr 64 (1,563 B) | 1,566 B | 391.5 vB | 783.0 vB |
@@ -106,15 +106,15 @@ Because signatures, leaf scripts, and control blocks live in the SegWit witness,
 | Dual-Leaf P2MR (`0xc2`) | SHRINCS alone (`0x01`) | 504 vB | 504 vB | 479 vB | 283 vB | 283 vB | 528 vB |
 | Dual-Leaf P2MR (`0xc2`) | SHRINCS + P-521 (`0x03`) | 604 vB | 604 vB | 579 vB | 333 vB | 332 vB | 628 vB |
 | Dual-Leaf P2MR (`0xc2`) | SHRINCS + P-521 + secp256k1 (`0x07`) | 652 vB | 652 vB | 627 vB | 357 vB | 356 vB | 676 vB |
-| HashCover P2MR (`0xc0`) | SHRINCS alone (single-leaf) | 495 vB | 495 vB | 478 vB | 283 vB | 274 vB | 519 vB |
-| HashCover P2MR (`0xc0`) | SHRINCS + secp256k1 (script hybrid) | 545 vB | 545 vB | 528 vB | 308 vB | 299 vB | 569 vB |
-| HashCover P2MR (`0xc0`) | SHRINCS + secp256k1 MuSig2 (2-of-2) | 520 vB | 520 vB | 503 vB | 308 vB | 299 vB | 569 vB |
-| HashCover Taproot (`v1` NUMS) | SHRINCS alone | 503 vB | 503 vB | 486 vB | 291 vB | 282 vB | 535 vB |
-| HashCover Taproot (`v1` NUMS) | SHRINCS + secp256k1 (script hybrid) | 553 vB | 553 vB | 536 vB | 316 vB | 307 vB | 585 vB |
+| Hashcover P2MR (`0xc0`) | SHRINCS alone (single-leaf) | 495 vB | 495 vB | 478 vB | 283 vB | 274 vB | 519 vB |
+| Hashcover P2MR (`0xc0`) | SHRINCS + secp256k1 (script hybrid) | 545 vB | 545 vB | 528 vB | 308 vB | 299 vB | 569 vB |
+| Hashcover P2MR (`0xc0`) | SHRINCS + secp256k1 MuSig2 (2-of-2) | 520 vB | 520 vB | 503 vB | 308 vB | 299 vB | 569 vB |
+| Hashcover Taproot (`v1` NUMS) | SHRINCS alone | 503 vB | 503 vB | 486 vB | 291 vB | 282 vB | 535 vB |
+| Hashcover Taproot (`v1` NUMS) | SHRINCS + secp256k1 (script hybrid) | 553 vB | 553 vB | 536 vB | 316 vB | 307 vB | 585 vB |
 
 ### Full Channel Transaction Vsizes Across SHRINCS Depths (SHRINCS Alone)
 
-| SHRINCS Tree / Counter | Sig Size | Dual-Leaf Commit | HashCover Commit | Dual-Leaf HTLC-succ | HashCover HTLC-succ | Dual-Leaf Penalty | HashCover Penalty |
+| SHRINCS Tree / Counter | Sig Size | Dual-Leaf Commit | Hashcover Commit | Dual-Leaf HTLC-succ | Hashcover HTLC-succ | Dual-Leaf Penalty | Hashcover Penalty |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | Unbalanced `d=64`, ctr 0 | 548 B | 448 vB | 439 vB | 423 vB | 422 vB | 472 vB | 463 vB |
 | Balanced `d=4` (16 sigs) | 596 B | 472 vB | 463 vB | 447 vB | 446 vB | 496 vB | 487 vB |
@@ -139,8 +139,8 @@ one signature per in-flight HTLC (`N = floor((65535 - 36 - sig) / sig)`):
 | 72 B (BOLT 3 ECDSA) | 908 | 454 |
 | 548 B (SHRINCS ctr 0) | 118 | 59 |
 | 660-661 B (SHRINCS depth-8) | 98 | 49 |
-| 692 B (HashCover SHRINCS + MuSig2 partial) | 93 | 46 |
-| 724 B (HashCover SHRINCS + secp256k1) | 89 | 44 |
+| 692 B (Hashcover SHRINCS + MuSig2 partial) | 93 | 46 |
+| 724 B (Hashcover SHRINCS + secp256k1) | 89 | 44 |
 | 789 B (SHRINCS balanced depth-16) | 82 | 41 |
 | 793 B (Dual-Leaf `0x03` SHRINCS + P-521) | 81 | 40 |
 | 857 B (Dual-Leaf `0x07` SHRINCS + P-521 + secp256k1) | 75 | 37 |
@@ -160,13 +160,13 @@ that trade-off by paying fees in a child transaction sized to the actual broadca
 
 ## 5. Consensus, Validation-Weight, and Relay Size Limits
 
-| Rule | Dual-Leaf `0xc2` (PQC) | Dual-Leaf `0xc4` (ECC) | HashCover `0xc0` (Tapscript / P2MR) |
+| Rule | Dual-Leaf `0xc2` (PQC) | Dual-Leaf `0xc4` (ECC) | Hashcover `0xc0` (Tapscript / P2MR) |
 |---|---|---|---|
 | Consensus stack item limit | 6,000 B (copy allowed) | 520 B | 520 B normally; **no 520 B cap on initial witness items** if script contains `OP_CHECKSHRINCS*`, but items > 520 B may never be copied, produced, or left on stack |
-| Standardness / relay stack item limit | 6,000 B | 197 B (largest `0xc4` sig + hash type) | **5,778 B on SHRINCSnet** when script contains `OP_CHECKSHRINCS*`; 80 B in other `0xc0` scripts (and 80 B in the upstream HashCover BIP) |
+| Standardness / relay stack item limit | 6,000 B | 197 B (largest `0xc4` sig + hash type) | **5,778 B on SHRINCSnet** when script contains `OP_CHECKSHRINCS*`; 80 B in other `0xc0` scripts (and 80 B in the upstream Hashcover BIP) |
 | Validation weight per check | 50 (all key types) | 50 | **75** (stateful SHRINCS), **750** (stateless SHRINCS), **50** (secp256k1 `OP_CHECKSIG*`); budget = `50 + serialized_witness_bytes` |
 
-Validation weight sanity check for HashCover `0xc0` 2-of-2 spends:
+Validation weight sanity check for Hashcover `0xc0` 2-of-2 spends:
 - **Stateful depth-8 (2 x 660 B):** witness is ~1,425 B -> budget ~1,475, cost `2 x 75 = 150` (~10% of budget).
 - **Stateless fallback (2 x 5,777 B):** witness is ~11,660 B -> budget ~11,710, cost `2 x 750 = 1,500` (~13% of budget).
 - Even a 1-of-1 minimum stateful spend (`548 B`) has budget ~`650` vs. cost `75`, so validation weight is never the binding constraint for Lightning spends.

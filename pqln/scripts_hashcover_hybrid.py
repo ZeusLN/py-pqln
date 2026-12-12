@@ -1,4 +1,4 @@
-"""P2MR script trees of a HashCover SHRINCS + secp256k1 hybrid channel (leaf version 0xc0).
+"""P2MR script trees of a Hashcover SHRINCS + secp256k1 hybrid channel (leaf version 0xc0).
 
 Every spend requires BOTH a BIP 340 secp256k1 Schnorr signature (OP_CHECKSIGVERIFY,
 key_version 0x00) AND a SHRINCS signature (OP_CHECKSHRINCS / OP_CHECKSHRINCSVERIFY,
@@ -30,7 +30,7 @@ from .fw import (
 
 
 def tree(leaves):
-    """A HashCover P2MR tree of 0xc0 tapscript leaves (single-leaf trees allowed)."""
+    """A Hashcover P2MR tree of 0xc0 tapscript leaves (single-leaf trees allowed)."""
     info = p2mr_construct(leaves)
     assert len(info.leaves) >= 1
     for leaf in info.leaves.values():

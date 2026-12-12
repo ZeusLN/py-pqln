@@ -4,7 +4,7 @@ post-quantum proposals and signature-scheme / curve combinations.
 
 Every vsize is measured by constructing real Bitcoin CTransaction objects with
 actual P2MR / Taproot / P2WSH scripts, control blocks, and witness stacks of the
-exact signature lengths specified by the Dual-Leaf P2MR and HashCover proposals.
+exact signature lengths specified by the Dual-Leaf P2MR and Hashcover proposals.
 
 Usage: python3 tools/compare_proposals.py"""
 import os
@@ -52,7 +52,7 @@ K_SECP = NUMS_XONLY      # valid BIP 340 x-only secp256k1 point
 K_SECP_COMP = b"\x02" + NUMS_XONLY  # compressed secp256k1 (P2WSH)
 K_P521 = bytes(66)       # P-521 x-only
 K_P521_SECP = bytes(98)  # Dual-Leaf 0xc4 hybrid (P-521 || secp256k1)
-K_SHRINCS = bytes(48)    # HashCover bare SHRINCS
+K_SHRINCS = bytes(48)    # Hashcover bare SHRINCS
 K_D_01 = bytes(49)       # Dual-Leaf 0xc2 0x01 SHRINCS
 K_D_03 = bytes(115)      # Dual-Leaf 0xc2 0x03 SHRINCS + P-521
 K_D_07 = bytes(147)      # Dual-Leaf 0xc2 0x07 SHRINCS + P-521 + secp256k1
@@ -175,7 +175,7 @@ def measure_dual_leaf(key_pqc, sig_pqc, key_ecc=K_P521, sig_ecc=SIG_P521 + 1):
 
 
 def measure_hashcover_p2mr(sig_shrincs=SIG_SHRINCS_D8, hybrid=None, secp_fallback_leaf=False):
-    """Measure HashCover P2MR (0xc0 tapscript, single-leaf allowed).
+    """Measure Hashcover P2MR (0xc0 tapscript, single-leaf allowed).
 
     hybrid:
       None          -> SHRINCS alone (OP_CHECKSHRINCS*)
@@ -249,7 +249,7 @@ def measure_hashcover_p2mr(sig_shrincs=SIG_SHRINCS_D8, hybrid=None, secp_fallbac
 
 
 def measure_hashcover_taproot(sig_shrincs=SIG_SHRINCS_D8, hybrid=None):
-    """Measure HashCover inside Taproot (v1, NUMS internal key -> +32 B control block per input)."""
+    """Measure Hashcover inside Taproot (v1, NUMS internal key -> +32 B control block per input)."""
     out_spk = p2tr_spk()
 
     def s1():
@@ -367,15 +367,15 @@ def main():
          measure_dual_leaf(K_D_03, SIG_SHRINCS_D8 + SIG_P521 + 1)),
         ("Dual-Leaf P2MR (0xc2)", "SHRINCS + P-521 + secp256k1 (0x07)", 147, SIG_SHRINCS_D8 + SIG_P521 + SIG_SECP + 1, SIG_SHRINCS_D8 + SIG_P521 + SIG_SECP + 1,
          measure_dual_leaf(K_D_07, SIG_SHRINCS_D8 + SIG_P521 + SIG_SECP + 1)),
-        ("HashCover P2MR (0xc0)", "SHRINCS alone (single-leaf)", 48, SIG_SHRINCS_D8, SIG_SHRINCS_D8,
+        ("Hashcover P2MR (0xc0)", "SHRINCS alone (single-leaf)", 48, SIG_SHRINCS_D8, SIG_SHRINCS_D8,
          measure_hashcover_p2mr(SIG_SHRINCS_D8, hybrid=None)),
-        ("HashCover P2MR (0xc0)", "SHRINCS + secp256k1 (script hybrid)", 80, SIG_SHRINCS_D8 + SIG_SECP, SIG_SHRINCS_D8 + SIG_SECP,
+        ("Hashcover P2MR (0xc0)", "SHRINCS + secp256k1 (script hybrid)", 80, SIG_SHRINCS_D8 + SIG_SECP, SIG_SHRINCS_D8 + SIG_SECP,
          measure_hashcover_p2mr(SIG_SHRINCS_D8, hybrid="secp")),
-        ("HashCover P2MR (0xc0)", "SHRINCS + secp256k1 MuSig2 (2-of-2)", 80, SIG_SHRINCS_D8 + 32, SIG_SHRINCS_D8 + 32,
+        ("Hashcover P2MR (0xc0)", "SHRINCS + secp256k1 MuSig2 (2-of-2)", 80, SIG_SHRINCS_D8 + 32, SIG_SHRINCS_D8 + 32,
          measure_hashcover_p2mr(SIG_SHRINCS_D8, hybrid="secp_musig2")),
-        ("HashCover Taproot (v1 NUMS)", "SHRINCS alone", 48, SIG_SHRINCS_D8, SIG_SHRINCS_D8,
+        ("Hashcover Taproot (v1 NUMS)", "SHRINCS alone", 48, SIG_SHRINCS_D8, SIG_SHRINCS_D8,
          measure_hashcover_taproot(SIG_SHRINCS_D8, hybrid=None)),
-        ("HashCover Taproot (v1 NUMS)", "SHRINCS + secp256k1 (script hybrid)", 80, SIG_SHRINCS_D8 + SIG_SECP, SIG_SHRINCS_D8 + SIG_SECP,
+        ("Hashcover Taproot (v1 NUMS)", "SHRINCS + secp256k1 (script hybrid)", 80, SIG_SHRINCS_D8 + SIG_SECP, SIG_SHRINCS_D8 + SIG_SECP,
          measure_hashcover_taproot(SIG_SHRINCS_D8, hybrid="secp")),
     ]
 
@@ -389,14 +389,14 @@ def main():
         htlc_tot, htlc_dir = max_htlcs_per_commit(msg_sig)
         print(f"| {prop} | {scheme} | {ksz} B | {ssz} B | {m['commit']} vB | {m['coop']} vB | {m['htlc_success']} vB | {m['to_local']} vB | {m['to_remote']} vB | {m['penalty']} vB | {htlc_tot} ({htlc_dir}) |")
 
-    print("\n## Optional secp256k1 fallback leaf in HashCover P2MR (0xc0, 2-leaf funding/to_remote)\n")
+    print("\n## Optional secp256k1 fallback leaf in Hashcover P2MR (0xc0, 2-leaf funding/to_remote)\n")
     hc2 = measure_hashcover_p2mr(SIG_SHRINCS_D8, hybrid=None, secp_fallback_leaf=True)
     print(f"- PQC leaf spend (funding/commit): {hc2['commit']} vB (+{hc2['commit'] - rows[7][5]['commit']} vB vs single-leaf)")
     print(f"- secp256k1 leaf coop close (2-of-2): {hc2['coop_ecc']} vB")
     print(f"- secp256k1 leaf to_remote sweep: {hc2['to_remote_ecc']} vB")
 
-    print("\n## SHRINCS signature-size sensitivity (Dual-Leaf 0xc2 0x01 vs HashCover 0xc0 SHRINCS alone)\n")
-    print("| SHRINCS state / tree | Sig size | Dual-Leaf Commit | HashCover Commit | Dual-Leaf HTLC-succ | HashCover HTLC-succ | Dual-Leaf Penalty | HashCover Penalty | Max HTLCs (HC) |")
+    print("\n## SHRINCS signature-size sensitivity (Dual-Leaf 0xc2 0x01 vs Hashcover 0xc0 SHRINCS alone)\n")
+    print("| SHRINCS state / tree | Sig size | Dual-Leaf Commit | Hashcover Commit | Dual-Leaf HTLC-succ | Hashcover HTLC-succ | Dual-Leaf Penalty | Hashcover Penalty | Max HTLCs (HC) |")
     print("|---|---:|---:|---:|---:|---:|---:|---:|---:|")
     for label, ssz in [
         ("Unbalanced ctr 0 (min stateful)", SIG_SHRINCS_C0),

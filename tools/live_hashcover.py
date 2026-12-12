@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""On SHRINCSnet: open four HashCover (0xc0 OP_CHECKSHRINCS*) channels from
+"""On SHRINCSnet: open four Hashcover (0xc0 OP_CHECKSHRINCS*) channels from
 alice-hc's single-leaf 0xc0 P2MR wallet:
 
   1. 0.10 sBTC channel: pay both ways off-chain, leave open.
@@ -62,7 +62,7 @@ def main():
     for label, c in (("open", open_ch), ("coop", coop_ch), ("force-close", fc_ch), ("breach", br_ch)):
         wait(lambda c=c: chan(A, c["channel_id"])["state"] == "NORMAL"
              and chan(B, c["channel_id"])["state"] == "NORMAL", f"{label} NORMAL")
-    print("all 4 HashCover channels NORMAL", flush=True)
+    print("all 4 Hashcover channels NORMAL", flush=True)
 
     # 1. Live open channel: pay both ways off-chain and leave open.
     pay(A, B, 200_000_000, open_ch["channel_id"])
