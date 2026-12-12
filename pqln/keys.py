@@ -10,7 +10,7 @@ import json
 import os
 import threading
 
-from .fw import KEY_TYPE_SHRINCS, p521, shrincs
+from .fw import KEY_TYPE_SHRINCS, generate_secp256k1_key, p521, shrincs, sign_secp256k1, verify_schnorr
 
 # Balanced FXMSS tree of depth 8: 256 stateful signatures, each 660 bytes.
 STRUCTURE = bytes([1, 8])
@@ -22,6 +22,8 @@ PQC_SIG_SIZE = SHRINCS_SIG_SIZE + 1
 HASHCOVER_SIG_SIZE = SHRINCS_SIG_SIZE
 HASHCOVER_CTX = b"bitcoin/tapscript"
 HASHCOVER_KEY_VERSION = 0x03
+# BIP 340 Schnorr signature (SIGHASH_DEFAULT) for HashCover secp256k1 script hybrids.
+SECP_SIG_SIZE = 64
 # A P-521 signature with an explicit hash type, in the Delving ECC (0xc4) leaf version.
 ECC_SIG_SIZE = 133
 
@@ -111,6 +113,28 @@ def verify_hashcover(pubkey, msg, sig):
     return shrincs.shrincs_verify(msg, sig, HASHCOVER_CTX, pubkey)
 
 
+class Secp256k1Key:
+    def __init__(self, seed):
+        self.seckey, self.pubkey = generate_secp256k1_key(seed)
+
+    def sign(self, msg):
+        return sign_secp256k1(self.seckey, msg)
+
+
+def verify_secp(pubkey, msg, sig):
+    if len(pubkey) != 32 or len(sig) != SECP_SIG_SIZE:
+        return False
+    return verify_schnorr(pubkey, sig, msg)
+
+
+def verify_hashcover_hybrid(shrincs_pub, secp_pub, msg_shrincs, msg_secp, packed_sig):
+    """Check a packed HashCover hybrid signature: secp_sig (64 B) || shrincs_sig (660 B)."""
+    if len(packed_sig) != SECP_SIG_SIZE + HASHCOVER_SIG_SIZE:
+        return False
+    return (verify_secp(secp_pub, msg_secp, packed_sig[:SECP_SIG_SIZE])
+            and verify_hashcover(shrincs_pub, msg_shrincs, packed_sig[SECP_SIG_SIZE:]))
+
+
 class P521Key:
     def __init__(self, seed):
         self.seckey, self.pubkey = p521.generate_key(seed)
@@ -139,6 +163,10 @@ class ChannelKeys:
         for role in P521_ROLES:
             seed = hashlib.sha256(node_seed + b"pqln/p521/" + role.encode() + index.to_bytes(4, "big")).digest()
             self.p521[role] = P521Key(seed)
+        self.secp = {}
+        for role in SHRINCS_ROLES:
+            seed = hashlib.sha256(node_seed + b"pqln/secp256k1/" + role.encode() + index.to_bytes(4, "big")).digest()
+            self.secp[role] = Secp256k1Key(seed)
         self.percommit_seed = hashlib.sha256(node_seed + b"pqln/percommit/" + index.to_bytes(4, "big")).digest()
 
     def per_commitment_secret(self, n):
@@ -151,6 +179,10 @@ class ChannelKeys:
     def public(self, proposal="delving"):
         if proposal == "hashcover":
             return {role: s.pubkey.hex() for role, s in self.shrincs.items()}
+        if proposal == "hashcover-hybrid":
+            pub = {role: s.pubkey.hex() for role, s in self.shrincs.items()}
+            pub.update({f"{role}_secp": k.pubkey.hex() for role, k in self.secp.items()})
+            return pub
         pub = {role: s.pqc_pubkey.hex() for role, s in self.shrincs.items()}
         pub.update({role: k.pubkey.hex() for role, k in self.p521.items()})
         return pub

@@ -177,11 +177,15 @@ class ChannelRuntime:
 
     # ---------------------------------------------------------------- opening
     def check_keys(self, keys, proposal="delving"):
-        if proposal == "hashcover":
+        if proposal in ("hashcover", "hashcover-hybrid"):
             for role in ("funding", "htlc", "delayed", "payment", "revocation"):
                 k = bytes.fromhex(keys[role])
                 if len(k) != 48:
                     raise ProtocolError(f"bad HashCover SHRINCS {role} key")
+                if proposal == "hashcover-hybrid":
+                    sk = bytes.fromhex(keys[f"{role}_secp"])
+                    if len(sk) != 32:
+                        raise ProtocolError(f"bad HashCover secp256k1 {role}_secp key")
             return
         for role in ("funding", "htlc", "delayed", "payment", "revocation"):
             k = bytes.fromhex(keys[role])
@@ -256,7 +260,7 @@ class ChannelRuntime:
     async def flow_accept(self, msg):
         d = self.d
         proposal = msg.get("proposal", "delving")
-        if proposal not in ("delving", "hashcover"):
+        if proposal not in ("delving", "hashcover", "hashcover-hybrid"):
             raise ProtocolError(f"unknown proposal {proposal}")
         if proposal != self.node.proposal:
             raise ProtocolError(f"proposal mismatch: peer offered {proposal}, node runs {self.node.proposal}")
@@ -604,8 +608,12 @@ class ChannelRuntime:
         self.d["state"] = "CLOSED"
 
     def sweep_input(self, txid, vout, txout, leaf, role, top=(), sequence=SEQUENCE_RBF, cltv=0):
+        if self.ch.is_hybrid:
+            signer = lambda m, ms: self.ch.sig_stack_1(self.ch.sign_pqc(role, m, ms))
+        else:
+            signer = lambda m: self.ch.sign_pqc(role, m)
         return {"txid": txid, "vout": vout, "txout": txout, "leaf": leaf, "sequence": sequence, "top": list(top),
-                "cltv": cltv, "signer": lambda m: self.ch.sign_pqc(role, m)}
+                "cltv": cltv, "hybrid": self.ch.is_hybrid, "signer": signer}
 
     def confirmations(self, txid):
         try:
@@ -923,8 +931,8 @@ def main():
     p.add_argument("--delay", type=int, default=6, help="to_self_delay we ask of the peer")
     p.add_argument("--min-depth", type=int, default=1)
     p.add_argument("--poll", type=float, default=1.0)
-    p.add_argument("--proposal", default="delving", choices=["delving", "hashcover"],
-                   help="P2MR soft-fork proposal: delving (0xc2/0xc4) or hashcover (0xc0 OP_CHECKSHRINCS*)")
+    p.add_argument("--proposal", default="delving", choices=["delving", "hashcover", "hashcover-hybrid"],
+                   help="P2MR soft-fork proposal: delving (0xc2/0xc4), hashcover (0xc0 SHRINCS), or hashcover-hybrid (0xc0 SHRINCS+secp256k1)")
     p.add_argument("--pq-wallet", action="store_true",
                    help="fund channels from the node's P2MR address and close and sweep to it, so no secp256k1 signature is used")
     args = p.parse_args()

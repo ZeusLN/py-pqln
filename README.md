@@ -11,6 +11,10 @@ proposals running side by side on [SHRINCSnet](https://shrincsnet.com) and on lo
   P2MR leaf version `0xc0` (BIP 342 tapscript with `OP_CHECKSHRINCS` / `OP_CHECKSHRINCSVERIFY`,
   bare 48-byte keys, `SIGHASH_DEFAULT`, single-leaf control blocks `0xc1`), scripts in
   [pqln/scripts_hashcover.py](pqln/scripts_hashcover.py).
+- **HashCover SHRINCS + secp256k1 hybrid** (`--proposal hashcover-hybrid`):
+  Same `0xc0` P2MR single-leaf trees, requiring both a BIP 340 secp256k1 signature
+  (`OP_CHECKSIGVERIFY`) and a SHRINCS signature (`OP_CHECKSHRINCS*`) on every spend, scripts in
+  [pqln/scripts_hashcover_hybrid.py](pqln/scripts_hashcover_hybrid.py).
 
 Poon-Dryja channels with BOLT 2 style messages and BOLT 3 style transactions, adapted for SHRINCS
 and P2MR. Does not interoperate with BOLT implementations. Test coins only; do not use with real
@@ -38,6 +42,10 @@ python3 tests/e2e_regtest.py --pq-wallet
 python3 tests/e2e_hashcover_regtest.py
 python3 tests/e2e_hashcover_regtest.py --pq-wallet
 
+# HashCover P2MR SHRINCS + secp256k1 script hybrid (0xc0, both sigs on every spend)
+python3 tests/e2e_hashcover_hybrid_regtest.py
+python3 tests/e2e_hashcover_hybrid_regtest.py --pq-wallet
+
 # Reproduce exact vsize comparison tables across proposals and curves
 python3 tools/compare_proposals.py
 ```
@@ -58,19 +66,19 @@ python3 -m pqln.cli --control 39736 pay <invoice> [channel_id]
 python3 -m pqln.cli --control 39736 close <channel_id> pqc   # or forceclose
 ```
 
-Use `--proposal delving` (the default) for Delving `0xc2`/`0xc4` channels.
+Use `--proposal delving` (default), `--proposal hashcover`, or `--proposal hashcover-hybrid`.
 
 ## Measured Sizes (`--pq-wallet`, Depth-8 SHRINCS)
 
-| Transaction | Delving P2MR (`0xc2`) | HashCover P2MR (`0xc0`) | Delta |
+| Transaction | Delving `0xc2` SHRINCS | HashCover `0xc0` SHRINCS | HashCover `0xc0` SHRINCS + secp256k1 |
 |---|---:|---:|---:|
-| Funding (1 P2MR input, 2 outputs) | 326 vB | 317 vB | -9 vB |
-| Commitment (2 balance outputs) | 504 vB | 495 vB | -9 vB |
-| Cooperative close (SHRINCS leaf) | 504 vB | 495 vB | -9 vB |
-| HTLC-success | 479 vB | 478 vB | -1 vB |
-| `to_local` CSV sweep | 283 vB | 283 vB | 0 vB |
-| `to_remote` sweep | 283 vB | 274 vB | -9 vB |
-| Penalty (2 inputs) | 528 vB | 519 vB | -9 vB |
+| Funding (1 P2MR input, 2 outputs) | 326 vB | 317 vB | 342 vB |
+| Commitment (2 balance outputs) | 504 vB | 495 vB | 545 vB |
+| Cooperative close | 504 vB | 495 vB | 545 vB |
+| HTLC-success | 479 vB | 478 vB | 528 vB |
+| `to_local` CSV sweep | 283 vB | 283 vB | 308 vB |
+| `to_remote` sweep | 283 vB | 274 vB | 299 vB |
+| Penalty (2 inputs) | 528 vB | 519 vB | 569 vB |
 
 ## Live SHRINCSnet Results
 
@@ -80,6 +88,7 @@ Full transaction logs, heights, sizes, and explorer links live in [results/](res
 |---|---|---|---|
 | 2026-12-09 | Delving (`0xc2`/`0xc4`) | Open PQ channel (`34ac3169...`), force close + CSV-6 sweep (`283 vB`), PQ breach penalty (`528 vB`) | [results/2026-12-09-delving-p2mr.md](results/2026-12-09-delving-p2mr.md) |
 | 2026-12-12 | HashCover (`0xc0`) | Open PQ channel (`cf70a68b...`), single-leaf coop close (`495 vB`), force close + both sweeps (`274 vB` / `283 vB`), same-block breach penalty (`519 vB`) | [results/2026-12-12-hashcover.md](results/2026-12-12-hashcover.md) |
+| 2026-12-12 | HashCover Hybrid (`0xc0` SHRINCS + secp256k1) | Open hybrid channel (`87c3d55f...`), coop close (`545 vB`), force close + `to_remote` (`299 vB`), same-block breach penalty (`569 vB`) | [results/2026-12-12-hashcover-hybrid.md](results/2026-12-12-hashcover-hybrid.md) |
 
 ## Documentation
 

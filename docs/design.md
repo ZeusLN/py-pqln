@@ -6,9 +6,13 @@ not interoperate with any BOLT implementation.
 
 ## Outputs
 
-Scripts for the two proposals live in separate modules:
-[pqln/scripts.py](../pqln/scripts.py) (Delving `0xc2`/`0xc4`) and
-[pqln/scripts_hashcover.py](../pqln/scripts_hashcover.py) (HashCover `0xc0`).
+Scripts for each mode live in separate modules:
+[pqln/scripts.py](../pqln/scripts.py) (Delving `0xc2`/`0xc4`),
+[pqln/scripts_hashcover.py](../pqln/scripts_hashcover.py) (HashCover `0xc0` SHRINCS alone), and
+[pqln/scripts_hashcover_hybrid.py](../pqln/scripts_hashcover_hybrid.py) (HashCover `0xc0`
+SHRINCS + secp256k1 script hybrid: `<secp_32> OP_CHECKSIGVERIFY <shrincs_48> OP_CHECKSHRINCS`
+for 1-of-1 leaves and `<s1> OP_CHECKSIGVERIFY <s2> OP_CHECKSIGVERIFY <k1> OP_CHECKSHRINCSVERIFY
+<k2> OP_CHECKSHRINCS` for 2-of-2 leaves).
 
 ### Delving (`pqln/scripts.py`)
 

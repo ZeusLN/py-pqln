@@ -1,9 +1,10 @@
 # Hybrid keys
 
-pqln signs every channel spend with a SHRINCS key alone: key type `0x01` in Delving P2MR
-(`0xc2`), or a bare 48-byte key with `OP_CHECKSHRINCS*` in HashCover P2MR (`0xc0`). Both
-proposals also support hybrid signatures that require breaking both SHRINCS and an elliptic
-curve to forge.
+pqln supports SHRINCS-only channels (`--proposal delving` with `0xc2` key type `0x01`, and
+`--proposal hashcover` with `0xc0` bare 48-byte keys) as well as live **HashCover
+`SHRINCS + secp256k1` script-hybrid channels** (`--proposal hashcover-hybrid`, implemented in
+[pqln/scripts_hashcover_hybrid.py](../pqln/scripts_hashcover_hybrid.py)). Both proposals support
+hybrid signatures that require breaking both SHRINCS and an elliptic curve to forge.
 
 For full transaction size and security comparisons across all proposals and curve combinations,
 see [proposals-and-curves.md](proposals-and-curves.md) and [signature-sizes.md](signature-sizes.md).
