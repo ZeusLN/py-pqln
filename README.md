@@ -2,42 +2,65 @@
 
 A prototype Lightning channel whose funding output, commitments, HTLCs and revocations are
 signed with SHRINCS, the stateful hash-based signature scheme, over Pay-to-Merkle-Root (P2MR,
-witness v2) outputs. It runs on SHRINCSnet (https://shrincsnet.com), the signet of the
-P2MR + SHRINCS + P-521 soft fork proposal of 2026-12-08, and on a local regtest with P2MR active.
+witness v2) outputs. It supports both post-quantum soft-fork proposals running side by side on
+SHRINCSnet (https://shrincsnet.com), as well as local regtest:
+
+- **Delving Bitcoin design** (`--proposal delving`, default; active from height 1 on SHRINCSnet):
+  P2MR leaf versions `0xc2` (PQC typed SHRINCS keys) and `0xc4` (ECC P-521 keys, disabled by the
+  Tripwire), with separate scripts in `pqln/scripts.py`.
+- **HashCover** (`--proposal hashcover`; active from height 1850 on SHRINCSnet):
+  P2MR leaf version `0xc0` (BIP 342 tapscript with `OP_CHECKSHRINCS` / `OP_CHECKSHRINCSVERIFY`,
+  bare 48-byte keys, `SIGHASH_DEFAULT`, and single-leaf trees with 1-byte control blocks `0xc1`),
+  with separate scripts in `pqln/scripts_hashcover.py`.
 
 This is a Poon-Dryja channel with BOLT 2 style messages and BOLT 3 style transactions, changed
 where SHRINCS and P2MR require it. It does not interoperate with any BOLT implementation.
 
 ## Requirements
 
-- The `26-12-08-p2mr-shrincs-p521` branch of https://github.com/shrincsnet/bitcoin-dev, built
-  with the wallet. pqln imports the SHRINCS, P-521 and P2MR code of its functional test
-  framework. Set `PQLN_BITCOIN_DEV` to the checkout (default `~/Repos/shrincsnet/bitcoin-dev`).
+- The `26-12-08-p2mr-shrincs-p521` branch of https://github.com/shrincsnet/bitcoin-dev (commit
+  `52785a9` or later for HashCover), built with the wallet. pqln imports the SHRINCS, P-521 and
+  P2MR code of its functional test framework. Set `PQLN_BITCOIN_DEV` to the checkout (default
+  `~/Repos/shrincsnet/bitcoin-dev`).
 - Python 3.11 or later. No other dependencies.
 
 ## Test
 
+Each proposal has its own regtest end-to-end test script. Both start a local `bitcoind` and two
+nodes, and run four channels: a cooperative close through the SHRINCS leaf; a force close with
+both sweeps; a revoked commitment and its penalty; and a held HTLC that goes on chain through an
+HTLC-success transaction. About 90 to 110 seconds each.
+
+    # Delving P2MR (0xc2 / 0xc4)
     python3 tests/e2e_regtest.py
-
-Starts a P2MR regtest bitcoind and two nodes, and runs four channels: a cooperative close through
-the SHRINCS leaf; a force close with both sweeps; a revoked commitment and its penalty; and a held
-HTLC that goes on chain through an HTLC-success transaction. About 90 seconds.
-
     python3 tests/e2e_regtest.py --pq-wallet
 
-The same four channels funded from the opener's P2MR address, with closes and sweeps paying to
-P2MR. It checks that every transaction it makes spends only P2MR outputs through PQC leaves with
-SHRINCS signatures.
+    # HashCover P2MR (0xc0 OP_CHECKSHRINCS*, single-leaf funding / to_remote / wallet)
+    python3 tests/e2e_hashcover_regtest.py
+    python3 tests/e2e_hashcover_regtest.py --pq-wallet
+
+With `--pq-wallet`, the four channels are funded from the opener's P2MR address, with closes and
+sweeps paying to P2MR. Each test verifies that every transaction spends only P2MR outputs through
+SHRINCS leaves with no secp256k1 signatures (and, for HashCover, checks leaf version `0xc0`,
+`OP_CHECKSHRINCS*`, 660-byte `SIGHASH_DEFAULT` signatures, and 1-byte `0xc1` control blocks on
+single-leaf spends).
+
+To reproduce the exact transaction vsize comparison tables across proposals and curves:
+
+    python3 tools/compare_proposals.py
 
 ## Run
 
-    python3 -m pqln.node --datadir ln/alice --network signet --bitcoin-datadir <bitcoind datadir> \
-        --rpcport 38432 --wallet alice --peer-port 39735 --control-port 39736 --feerate 3
+    python3 -m pqln.node --datadir ln/alice --network signet --proposal delving \
+        --bitcoin-datadir <bitcoind datadir> --rpcport 38432 --wallet alice \
+        --peer-port 39735 --control-port 39736 --feerate 3
     python3 -m pqln.cli --control 39736 connect 127.0.0.1 39745
     python3 -m pqln.cli --control 39736 open <peer node_id> 10000000
     python3 -m pqln.cli --control 39746 invoice 100000000        # msat
     python3 -m pqln.cli --control 39736 pay <invoice> [channel_id]
     python3 -m pqln.cli --control 39736 close <channel_id> pqc  # or forceclose
+
+Pass `--proposal hashcover` on both nodes to open HashCover (`0xc0`) channels instead.
 
 ## On SHRINCSnet
 
@@ -60,15 +83,20 @@ Transactions from 2026-12-09, viewable at https://mempool.shrincsnet.com/tx/<txi
 
 ### Outputs
 
-A P2MR tree of one leaf can be spent without running its script, so every output here has two
-leaves or more (`scripts.tree()` asserts it). Keys in PQC leaves (version `0xc2`) are 49-byte
-SHRINCS keys; keys in ECC leaves (`0xc4`) are 66-byte P-521 keys.
+Scripts for the two proposals live in separate modules: `pqln/scripts.py` (Delving `0xc2`/`0xc4`)
+and `pqln/scripts_hashcover.py` (HashCover `0xc0`).
+
+#### Delving (`pqln/scripts.py`)
+
+A P2MR tree of one leaf of version `0xc2` or `0xc4` can be spent without running its script, so
+every Delving output has two leaves or more (`scripts.tree()` asserts it). Keys in PQC leaves
+(`0xc2`) are 49-byte SHRINCS keys; keys in ECC leaves (`0xc4`) are 66-byte P-521 keys.
 
 | Output | Leaves |
 |---|---|
-| funding | PQC: `<A> CHECKSIGVERIFY <B> CHECKSIG`; ECC: the same with P-521 keys |
+| funding | PQC (`0xc2`): `<A> CHECKSIGVERIFY <B> CHECKSIG`; ECC (`0xc4`): the same with P-521 keys |
 | to_local | `<delay> CSV DROP <delayed> CHECKSIG`; `SHA256 <revocation hash> EQUALVERIFY <their revocation key> CHECKSIG` |
-| to_remote | PQC: `<payment> CHECKSIG`; ECC: `<payment P-521> CHECKSIG` |
+| to_remote | PQC (`0xc2`): `<payment> CHECKSIG`; ECC (`0xc4`): `<payment P-521> CHECKSIG` |
 | offered HTLC | success: `SIZE 32 EQUALVERIFY SHA256 <hash> EQUALVERIFY <their htlc> CHECKSIG`; timeout: 2-of-2 htlc keys (HTLC-timeout tx); revocation leaf |
 | received HTLC | success: preimage and 2-of-2 htlc keys (HTLC-success tx); timeout: `<cltv> CLTV DROP <their htlc> CHECKSIG`; revocation leaf |
 | HTLC tx output | as to_local |
@@ -78,17 +106,35 @@ valid after the Tripwire disables the ECC leaf version. The ECC leaves give a ch
 close and to_remote sweep while P-521 is allowed. They make those paths as strong as P-521, which
 is the trade the proposal makes for every output.
 
+#### HashCover (`pqln/scripts_hashcover.py`)
+
+Under HashCover (BIP 360 0.13.0 + `bip-checkshrincs`), P2MR leaves of version `0xc0` execute BIP
+342 tapscript at every depth, including single-leaf trees (1-byte control block `0xc1`). Keys are
+bare 48-byte SHRINCS public keys checked by `OP_CHECKSHRINCS` / `OP_CHECKSHRINCSVERIFY`. Because
+HashCover has no Tripwire, `funding`, `to_remote`, and the P2MR wallet omit any ECC-only spend
+leaf and use single-leaf `0xc0` trees instead.
+
+| Output | Leaves (all version `0xc0`) |
+|---|---|
+| funding | single leaf: `<A> CHECKSHRINCSVERIFY <B> CHECKSHRINCS` |
+| to_local | `<delay> CSV DROP <delayed> CHECKSHRINCS`; `SHA256 <revocation hash> EQUALVERIFY <their revocation key> CHECKSHRINCS` |
+| to_remote | single leaf: `<payment> CHECKSHRINCS` |
+| offered HTLC | success: `SIZE 32 EQUALVERIFY SHA256 <hash> EQUALVERIFY <their htlc> CHECKSHRINCS`; timeout: 2-of-2 htlc keys; revocation leaf |
+| received HTLC | success: preimage and 2-of-2 htlc keys; timeout: `<cltv> CLTV DROP <their htlc> CHECKSHRINCS`; revocation leaf |
+| HTLC tx output | as to_local |
+
 ### Signature schemes
 
-| Where | Scheme |
-|---|---|
-| Funding 2-of-2 spent by commitments and HTLC transactions; to_local delay and revocation leaves; HTLC leaves; PQC sweep leaves | SHRINCS alone, key type `0x01`: 661 bytes per signature with the hash type |
-| Funding ECC leaf (cooperative close), to_remote ECC leaf | P-521 alone, 66-byte keys, 133 bytes per signature with the hash type. None of the SHRINCSnet transactions below used these leaves. |
-| Funding transaction inputs | With `--pq-wallet`: the node's P2MR address, SHRINCS through its PQC leaf. Without it: Bitcoin Core's wallet (P2TR, a 64-byte secp256k1 Schnorr signature) |
+| Where | Delving (`--proposal delving`) | HashCover (`--proposal hashcover`) |
+|---|---|---|
+| Funding 2-of-2, commitments, HTLCs, `to_local`, revocations, PQC sweeps | SHRINCS alone, `0xc2` key type `0x01` (49 B key), empty context, `key_version` `0x01`, mandatory hash type byte: **661 B** | SHRINCS alone, `0xc0` bare key (48 B key), context `"bitcoin/tapscript"`, `key_version` `0x03`, `SIGHASH_DEFAULT` (no hash type byte): **660 B** |
+| Optional ECC cooperative / `to_remote` leaf | P-521 alone (`0xc4`), 66 B key, 132-133 B sig (disabled by Tripwire; unused by the SHRINCSnet txs above) | Not included (HashCover has no Tripwire, so an ECC-only leaf would weaken quantum security) |
+| Funding transaction inputs | With `--pq-wallet`: 2-leaf `0xc2`/`0xc4` P2MR wallet, signed via `0xc2`. Without it: Core P2TR wallet (64 B secp256k1) | With `--pq-wallet`: single-leaf `0xc0` P2MR wallet (control block `0xc1`). Without it: Core P2TR wallet |
 
-The hybrid key types (`0x03` SHRINCS + P-521, `0x07` SHRINCS + P-521 + secp256k1) are not used.
-[docs/hybrid-keys.md](docs/hybrid-keys.md) compares them with SHRINCS alone: signature sizes,
-what they protect against, what they cost, and what switching would change.
+Hybrid keys (`0x03`, `0x07` in Delving; `<secp> CHECKSIGVERIFY <shrincs> CHECKSHRINCS` in
+HashCover) are not used by the live node. See [docs/hybrid-keys.md](docs/hybrid-keys.md) and
+[docs/proposals-and-curves.md](docs/proposals-and-curves.md) for exact transaction sizes and
+security trade-offs across all curve and proposal combinations.
 
 **Funding.** Bitcoin Core's wallet can pay to a P2MR address but cannot sign for one. Without
 `--pq-wallet`, the funding transaction spends Core wallet coins, so the open carries a secp256k1
@@ -134,14 +180,22 @@ one signature per HTLC, so 661-byte signatures allow about 97 HTLCs per commitme
 at most 48 accepted HTLCs per direction. pqln does not enforce this limit yet; its messages are
 JSON lines without the BOLT limit.
 
-### Sizes on chain (2 sat/vB regtest run)
+### Sizes on chain (2 sat/vB regtest runs, `--pq-wallet`)
 
-| Transaction | vsize |
-|---|---|
-| commitment, two balance outputs | 504 vB |
-| cooperative close, SHRINCS leaf | 504 vB |
-| HTLC-success | 479 vB |
-| penalty, two inputs | 528 vB |
+| Transaction | Delving P2MR (`0xc2`) | HashCover P2MR (`0xc0`) | Delta |
+|---|---:|---:|---:|
+| funding (1 P2MR input, 2 outputs) | 326 vB | 317 vB | -9 vB |
+| commitment, two balance outputs | 504 vB | 495 vB | -9 vB |
+| cooperative close, SHRINCS leaf | 504 vB | 495 vB | -9 vB |
+| HTLC-success | 479 vB | 478 vB | -1 vB |
+| `to_local` CSV sweep | 283 vB | 283 vB | 0 vB |
+| `to_remote` sweep | 283 vB | 274 vB | -9 vB |
+| penalty, two inputs | 528 vB | 519 vB | -9 vB |
+
+See [docs/signature-sizes.md](docs/signature-sizes.md) for the full breakdown of signature
+sizes, SHRINCS tree shapes, BOLT wire limits, and consensus/relay bounds, and
+[docs/proposals-and-curves.md](docs/proposals-and-curves.md) for the full proposal and curve
+comparison matrix.
 
 ## Not done
 
