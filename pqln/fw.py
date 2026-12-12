@@ -10,7 +10,9 @@ BITCOIN_DEV = os.environ.get("PQLN_BITCOIN_DEV", os.path.expanduser("~/Repos/shr
 sys.path.insert(0, os.path.join(BITCOIN_DEV, "test", "functional"))
 
 from test_framework.crypto import p521, shrincs  # noqa: E402,F401
-from test_framework.key import verify_schnorr  # noqa: E402,F401
+from test_framework.crypto.secp256k1 import FAST_G, GE  # noqa: E402,F401
+from test_framework.key import ORDER, TaggedHash, verify_schnorr  # noqa: E402,F401
+from test_framework.script_util import PAY_TO_ANCHOR  # noqa: E402,F401
 from test_framework.messages import (  # noqa: E402,F401
     COutPoint,
     CTransaction,
@@ -21,6 +23,8 @@ from test_framework.messages import (  # noqa: E402,F401
     tx_from_hex,
 )
 from test_framework.p2mr import (  # noqa: E402,F401
+    KEY_TYPE_HYBRID,
+    KEY_TYPE_HYBRID_SECP256K1,
     KEY_TYPE_SHRINCS,
     LEAF_VERSION_ECC,
     LEAF_VERSION_PQC,

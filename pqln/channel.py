@@ -9,16 +9,21 @@ commitment pays are a snapshot:
 Parties are named "opener" and "accepter" in snapshots, so both sides build
 byte-identical transactions. "local" and "remote" are relative to this node.
 
-Fees are fixed in advance, so they are sized for the largest signature each
-witness can hold: a stateful SHRINCS signature of a depth-8 balanced tree (660
-bytes, plus the hash type), never a stateless one (5777)."""
+With truc=False (default), fees are fixed in advance for balanced depth-8
+SHRINCS signatures (660 B). With truc=True, commitments are zero-fee v3 (TRUC)
+transactions carrying a 0-sat Pay-to-Anchor (P2A) output, so the broadcaster
+pays fees dynamically via a v3 CPFP child regardless of actual witness size
+(including the 5,777 B stateless SHRINCS fallback)."""
 import hashlib
 
-from . import scripts, scripts_hashcover, scripts_hashcover_hybrid
+from . import musig2, scripts, scripts_hashcover, scripts_hashcover_hybrid, scripts_hashcover_musig2
 from .fw import (
+    KEY_TYPE_HYBRID,
+    KEY_TYPE_HYBRID_SECP256K1,
     KEY_TYPE_SHRINCS,
     LEAF_VERSION_PQC,
     LEAF_VERSION_TAPSCRIPT,
+    PAY_TO_ANCHOR,
     COutPoint,
     CTransaction,
     CTxIn,
@@ -34,43 +39,72 @@ from .keys import (
     HASHCOVER_CTX,
     HASHCOVER_KEY_VERSION,
     HASHCOVER_SIG_SIZE,
+    PQC_HYBRID_03_SIG_SIZE,
+    PQC_HYBRID_07_SIG_SIZE,
     PQC_SIG_SIZE,
     SECP_SIG_SIZE,
+    verify_delving_0x03,
+    verify_delving_0x07,
     verify_ecc,
     verify_hashcover,
     verify_hashcover_hybrid,
     verify_pqc,
 )
 
+PROPOSALS = (
+    "delving",
+    "delving-0x03",
+    "delving-0x07",
+    "hashcover",
+    "hashcover-hybrid",
+    "hashcover-musig2",
+)
 DUST_LIMIT = 546
 SEQUENCE_RBF = 0xfffffffd
+MUSIG2_PUBNONCE_SIZE = 66
+MUSIG2_PSIG_SIZE = 32
 
 
 def other(party):
     return "accepter" if party == "opener" else "opener"
 
 
-def key_version(leaf):
+def key_version(leaf, proposal="delving"):
     if leaf.version == LEAF_VERSION_TAPSCRIPT:
         return HASHCOVER_KEY_VERSION
-    return KEY_TYPE_SHRINCS if leaf.version == LEAF_VERSION_PQC else 0
+    if leaf.version == LEAF_VERSION_PQC:
+        return {
+            "delving": KEY_TYPE_SHRINCS,
+            "delving-0x03": KEY_TYPE_HYBRID,
+            "delving-0x07": KEY_TYPE_HYBRID_SECP256K1,
+        }[proposal]
+    return 0
 
 
 def hash_type(leaf):
     return SIGHASH_DEFAULT if leaf.version == LEAF_VERSION_TAPSCRIPT else SIGHASH_ALL
 
 
-def dummy_sig(leaf):
+def dummy_sig(leaf, proposal="delving"):
     if leaf.version == LEAF_VERSION_TAPSCRIPT:
         return bytes(HASHCOVER_SIG_SIZE)
-    return bytes(PQC_SIG_SIZE if leaf.version == LEAF_VERSION_PQC else ECC_SIG_SIZE)
+    if leaf.version == LEAF_VERSION_PQC:
+        return bytes({
+            "delving": PQC_SIG_SIZE,
+            "delving-0x03": PQC_HYBRID_03_SIG_SIZE,
+            "delving-0x07": PQC_HYBRID_07_SIG_SIZE,
+        }[proposal])
+    return bytes(ECC_SIG_SIZE)
 
 
-def dummy_sig_stack(leaf, count=1, hybrid=False):
+def dummy_sig_stack(leaf, count=1, proposal="delving"):
     """Placeholder witness signature stack for fee estimation (1-of-1 or 2-of-2)."""
-    if hybrid:
+    if proposal == "hashcover-hybrid":
         return [bytes(HASHCOVER_SIG_SIZE)] * count + [bytes(SECP_SIG_SIZE)] * count
-    return [dummy_sig(leaf)] * count
+    if proposal == "hashcover-musig2":
+        # 2-of-2 aggregates the secp256k1 side into ONE 64 B Schnorr sig; 1-of-1 also has 1.
+        return [bytes(HASHCOVER_SIG_SIZE)] * count + [bytes(SECP_SIG_SIZE)]
+    return [dummy_sig(leaf, proposal)] * count
 
 
 def set_witness(tx, i, stack, leaf):
@@ -87,8 +121,8 @@ def vsize_with(tx, witnesses):
     return t.get_vsize()
 
 
-def sighash(tx, spent, i, leaf):
-    return p2mr_sighash(tx, spent, hash_type(leaf), i, leaf, key_version=key_version(leaf))
+def sighash(tx, spent, i, leaf, proposal="delving"):
+    return p2mr_sighash(tx, spent, hash_type(leaf), i, leaf, key_version=key_version(leaf, proposal))
 
 
 def sighash_secp(tx, spent, i, leaf):
@@ -105,47 +139,120 @@ class Channel:
         self.d = d
         self.keys = keys
         self.proposal = d.get("proposal", "delving")
-        self.is_hybrid = self.proposal == "hashcover-hybrid"
+        self.truc = bool(d.get("truc", False))
+        self.is_hc_secp = self.proposal in ("hashcover-hybrid", "hashcover-musig2")
+        self.is_musig2 = self.proposal == "hashcover-musig2"
         self.scripts = {
             "delving": scripts,
+            "delving-0x03": scripts,
+            "delving-0x07": scripts,
             "hashcover": scripts_hashcover,
             "hashcover-hybrid": scripts_hashcover_hybrid,
+            "hashcover-musig2": scripts_hashcover_musig2,
         }[self.proposal]
         self.me = "opener" if d["is_opener"] else "accepter"
         self.them = other(self.me)
 
-    def sign_pqc(self, role, msg, msg_secp=None):
+    def sign_pqc(self, role, msg, msg_secp=None, *, stateless=False):
         """Return our signature for `role`:
         - delving: 661 B (SHRINCS + SIGHASH_ALL)
+        - delving-0x03: 793 B (P-521 || SHRINCS + SIGHASH_ALL)
+        - delving-0x07: 857 B (secp256k1 || P-521 || SHRINCS + SIGHASH_ALL)
         - hashcover: 660 B (SHRINCS, SIGHASH_DEFAULT)
-        - hashcover-hybrid: 724 B packed as secp_sig (64 B) || shrincs_sig (660 B)."""
-        if self.is_hybrid:
+        - hashcover-hybrid / hashcover-musig2 (1-of-1): 724 B packed as secp_64 || shrincs."""
+        if self.is_hc_secp:
             assert msg_secp is not None
-            return self.keys.secp[role].sign(msg_secp) + self.keys.shrincs[role].sign(msg, ctx=HASHCOVER_CTX)
+            return self.keys.secp[role].sign(msg_secp) + self.keys.shrincs[role].sign(msg, ctx=HASHCOVER_CTX, stateless=stateless)
         if self.proposal == "hashcover":
-            return self.keys.shrincs[role].sign(msg, ctx=HASHCOVER_CTX)
-        return self.keys.shrincs[role].sign(msg) + bytes([SIGHASH_ALL])
+            return self.keys.shrincs[role].sign(msg, ctx=HASHCOVER_CTX, stateless=stateless)
+        if self.proposal == "delving-0x03":
+            p521_sig = self.keys.p521_pqc[role].sign(msg)
+            sh_sig = self.keys.shrincs[role].sign(msg + p521_sig, stateless=stateless)
+            return p521_sig + sh_sig + bytes([SIGHASH_ALL])
+        if self.proposal == "delving-0x07":
+            secp_sig = self.keys.secp[role].sign(msg)
+            p521_sig = self.keys.p521_pqc[role].sign(msg + secp_sig)
+            sh_sig = self.keys.shrincs[role].sign(msg + secp_sig + p521_sig, stateless=stateless)
+            return secp_sig + p521_sig + sh_sig + bytes([SIGHASH_ALL])
+        return self.keys.shrincs[role].sign(msg, stateless=stateless) + bytes([SIGHASH_ALL])
 
     def verify_remote_pqc(self, role, msg, sig, msg_secp=None):
-        if self.is_hybrid:
+        if self.proposal == "hashcover-hybrid":
             assert msg_secp is not None
             return verify_hashcover_hybrid(self.pub("remote", role), self.pub("remote", f"{role}_secp"),
                                            msg, msg_secp, sig)
         if self.proposal == "hashcover":
             return verify_hashcover(self.pub("remote", role), msg, sig)
+        if self.proposal == "delving-0x03":
+            return verify_delving_0x03(self.pub("remote", role), msg, sig)
+        if self.proposal == "delving-0x07":
+            return verify_delving_0x07(self.pub("remote", role), msg, sig)
         return verify_pqc(self.pub("remote", role), msg, sig)
 
     def sig_stack_1(self, sig):
         """Witness stack items for a 1-of-1 spend (bottom to top)."""
-        if self.is_hybrid:
+        if self.is_hc_secp:
             return [sig[SECP_SIG_SIZE:], sig[:SECP_SIG_SIZE]]
         return [sig]
 
     def sig_stack_2(self, sig1, sig2):
         """Witness stack items for a 2-of-2 spend where sig1 is key 1 and sig2 is key 2."""
-        if self.is_hybrid:
+        if self.proposal == "hashcover-hybrid":
             return [sig2[SECP_SIG_SIZE:], sig1[SECP_SIG_SIZE:], sig2[:SECP_SIG_SIZE], sig1[:SECP_SIG_SIZE]]
         return [sig2, sig1]
+
+    # ---- MuSig2 helpers (hashcover-musig2) ----
+    def musig2_ctx(self, role, holder=None):
+        """BIP 327 KeyAgg (agg_xonly, ctx) matching the exact key order in the 2-of-2 script."""
+        if role == "funding":
+            pks = ([self.pub("local", "funding_secp"), self.pub("remote", "funding_secp")]
+                   if self.local_first() else
+                   [self.pub("remote", "funding_secp"), self.pub("local", "funding_secp")])
+        else:
+            cp = "remote" if holder == "local" else "local"
+            pks = [self.pub(holder, "htlc_secp"), self.pub(cp, "htlc_secp")]
+        return musig2.key_agg(pks)
+
+    def musig2_gen_nonce(self, role, holder="local"):
+        agg_xonly, _ = self.musig2_ctx(role, holder)
+        sk = self.keys.secp[role].seckey
+        pk33 = self.keys.secp[role].compressed
+        return musig2.nonce_gen(sk, pk33, agg_xonly)
+
+    def _musig2_sign_for_peer(self, role, holder, peer_pubnonce, msg_sh, msg_secp):
+        """Produce packed `our_pubnonce (66) || our_psig (32) || our_shrincs` for a peer's tx."""
+        _, ctx = self.musig2_ctx(role, holder)
+        our_sn, our_pn = self.musig2_gen_nonce(role, holder)
+        an = musig2.nonce_agg([our_pn, peer_pubnonce])
+        psig = musig2.sign(our_sn, self.keys.secp[role].seckey, an, ctx, msg_secp)
+        sh_sig = self.keys.shrincs[role].sign(msg_sh, ctx=HASHCOVER_CTX)
+        return our_pn + psig + sh_sig
+
+    def _musig2_verify_from_peer(self, role, holder, our_pubnonce, packed, msg_sh, msg_secp):
+        if len(packed) < MUSIG2_PUBNONCE_SIZE + MUSIG2_PSIG_SIZE + 2:
+            return False
+        peer_pn = packed[:MUSIG2_PUBNONCE_SIZE]
+        peer_psig = packed[MUSIG2_PUBNONCE_SIZE:MUSIG2_PUBNONCE_SIZE + MUSIG2_PSIG_SIZE]
+        sh_sig = packed[MUSIG2_PUBNONCE_SIZE + MUSIG2_PSIG_SIZE:]
+        _, ctx = self.musig2_ctx(role, holder)
+        an = musig2.nonce_agg([peer_pn, our_pubnonce])
+        return (musig2.partial_sig_verify(peer_psig, peer_pn, self.pub("remote", f"{role}_secp"), an, ctx, msg_secp)
+                and verify_hashcover(self.pub("remote", role), msg_sh, sh_sig))
+
+    def _musig2_complete(self, role, holder, our_secnonce, packed_peer, msg_sh, msg_secp, *, stateless=False):
+        """Combine peer's packed signature with our secnonce + SHRINCS sig -> (musig2_sig_64, our_sh, peer_sh)."""
+        peer_pn = packed_peer[:MUSIG2_PUBNONCE_SIZE]
+        peer_psig = packed_peer[MUSIG2_PUBNONCE_SIZE:MUSIG2_PUBNONCE_SIZE + MUSIG2_PSIG_SIZE]
+        peer_sh = packed_peer[MUSIG2_PUBNONCE_SIZE + MUSIG2_PSIG_SIZE:]
+        our_pn_k1 = musig2.FAST_G.mul(int.from_bytes(our_secnonce[:32], "big")).to_bytes_compressed()
+        our_pn_k2 = musig2.FAST_G.mul(int.from_bytes(our_secnonce[32:64], "big")).to_bytes_compressed()
+        our_pn = our_pn_k1 + our_pn_k2
+        _, ctx = self.musig2_ctx(role, holder)
+        an = musig2.nonce_agg([peer_pn, our_pn])
+        our_psig = musig2.sign(our_secnonce, self.keys.secp[role].seckey, an, ctx, msg_secp)
+        agg_sig = musig2.partial_sig_agg([peer_psig, our_psig], an, ctx, msg_secp)
+        our_sh = self.keys.shrincs[role].sign(msg_sh, ctx=HASHCOVER_CTX, stateless=stateless)
+        return agg_sig, our_sh, peer_sh
 
     # ---- keys ----
     def pub(self, side, role):
@@ -160,7 +267,7 @@ class Channel:
 
     # ---- funding ----
     def funding_info(self):
-        if self.is_hybrid:
+        if self.is_hc_secp:
             return self.scripts.funding_tree(self.pub("local", "funding"), self.pub("remote", "funding"),
                                              self.pub("local", "funding_secp"), self.pub("remote", "funding_secp"))
         if self.proposal == "hashcover":
@@ -198,7 +305,7 @@ class Channel:
         hp = self.me if holder == "local" else self.them
         cp_side = "remote" if holder == "local" else "local"
         ph = bytes.fromhex(h["payment_hash"])
-        if self.is_hybrid:
+        if self.is_hc_secp:
             if h["offerer"] == hp:
                 return self.scripts.offered_htlc_tree(
                     ph, self.pub(holder, "htlc"), self.pub(holder, "htlc_secp"),
@@ -216,7 +323,7 @@ class Channel:
 
     def delayed_tree(self, holder, rev_hash):
         cp_side = "remote" if holder == "local" else "local"
-        if self.is_hybrid:
+        if self.is_hc_secp:
             return self.scripts.to_local_tree(
                 self.pub(holder, "delayed"), self.pub(holder, "delayed_secp"),
                 self.delay_of(holder), rev_hash,
@@ -225,7 +332,7 @@ class Channel:
                                           self.pub(cp_side, "revocation"))
 
     def remote_tree(self, cp_side):
-        if self.is_hybrid:
+        if self.is_hc_secp:
             return self.scripts.to_remote_tree(self.pub(cp_side, "payment"), self.pub(cp_side, "payment_secp"))
         if self.proposal == "hashcover":
             return self.scripts.to_remote_tree(self.pub(cp_side, "payment"))
@@ -239,7 +346,7 @@ class Channel:
         tx = CTransaction()
         tx.vin = [CTxIn(COutPoint(0, 0), nSequence=0)]
         tx.vout = [CTxOut(0, self.delayed_tree(holder, rev_hash).scriptPubKey)]
-        stack = dummy_sig_stack(leaf, 2, hybrid=self.is_hybrid) + ([] if offered else [bytes(32)])
+        stack = dummy_sig_stack(leaf, 2, proposal=self.proposal) + ([] if offered else [bytes(32)])
         return self.d["feerate"] * vsize_with(tx, [(stack, leaf)])
 
     def commitment(self, holder, n, snap, rev_hash):
@@ -259,15 +366,19 @@ class Channel:
         remote_tree = self.remote_tree(cp_side)
 
         tx = CTransaction()
-        tx.version = 2
+        tx.version = 3 if self.truc else 2
         obscured = n ^ self.obscure()
         tx.vin = [CTxIn(self.funding_outpoint(), nSequence=(0x80 << 24) | ((obscured >> 24) & 0xffffff))]
         tx.nLockTime = (0x20 << 24) | (obscured & 0xffffff)
-        # The fee is set by the weight with both balance outputs and every untrimmed HTLC.
-        tx.vout = [CTxOut(0, o["tree"].scriptPubKey) for o in outs] + \
-                  [CTxOut(0, local_tree.scriptPubKey), CTxOut(0, remote_tree.scriptPubKey)]
-        leaf = self.funding_info().leaves["pqc"]
-        fee = self.d["feerate"] * vsize_with(tx, [(dummy_sig_stack(leaf, 2, hybrid=self.is_hybrid), leaf)])
+        if self.truc:
+            # Zero-fee TRUC v3 commitment with a 0-sat Pay-to-Anchor output for CPFP.
+            fee = 0
+            outs.append({"kind": "anchor", "amount": 0, "spk": bytes(PAY_TO_ANCHOR)})
+        else:
+            tx.vout = [CTxOut(0, o["tree"].scriptPubKey) for o in outs] + \
+                      [CTxOut(0, local_tree.scriptPubKey), CTxOut(0, remote_tree.scriptPubKey)]
+            leaf = self.funding_info().leaves["pqc"]
+            fee = self.d["feerate"] * vsize_with(tx, [(dummy_sig_stack(leaf, 2, proposal=self.proposal), leaf)])
 
         bal = {p: snap["bal"][p] // 1000 for p in ("opener", "accepter")}
         if bal["opener"] < fee:
@@ -278,14 +389,14 @@ class Channel:
         if bal[cp] >= self.d["dust_limit"]:
             outs.append({"kind": "to_remote", "amount": bal[cp], "tree": remote_tree})
         outs.sort(key=bip69_key)
-        tx.vout = [CTxOut(o["amount"], o["tree"].scriptPubKey) for o in outs]
+        tx.vout = [CTxOut(o["amount"], o["tree"].scriptPubKey if o.get("tree") else o["spk"]) for o in outs]
         return tx, outs
 
     def commitment_sighash(self, tx):
-        return sighash(tx, [self.funding_txout()], 0, self.funding_info().leaves["pqc"])
+        return sighash(tx, [self.funding_txout()], 0, self.funding_info().leaves["pqc"], proposal=self.proposal)
 
     def commitment_sighash_secp(self, tx):
-        return sighash_secp(tx, [self.funding_txout()], 0, self.funding_info().leaves["pqc"]) if self.is_hybrid else None
+        return sighash_secp(tx, [self.funding_txout()], 0, self.funding_info().leaves["pqc"]) if self.is_hc_secp else None
 
     def htlc_txs(self, holder, commit_tx, outs, rev_hash):
         """HTLC-timeout and HTLC-success transactions of a commitment, by HTLC id."""
@@ -308,47 +419,87 @@ class Channel:
         return res
 
     def htlc_sighash(self, htx):
-        return sighash(htx["tx"], [htx["spent"]], 0, htx["leaf"])
+        return sighash(htx["tx"], [htx["spent"]], 0, htx["leaf"], proposal=self.proposal)
 
     def htlc_sighash_secp(self, htx):
-        return sighash_secp(htx["tx"], [htx["spent"]], 0, htx["leaf"]) if self.is_hybrid else None
+        return sighash_secp(htx["tx"], [htx["spent"]], 0, htx["leaf"]) if self.is_hc_secp else None
 
-    def sign_remote_commitment(self, n, snap, rev_hash):
+    def sign_remote_commitment(self, n, snap, rev_hash, peer_nonces=None):
         """Our signatures for the counterparty's commitment n: one of the funding
         input, one of each HTLC transaction."""
         tx, outs = self.commitment("remote", n, snap, rev_hash)
+        htxs = sorted(self.htlc_txs("remote", tx, outs, rev_hash).items())
+        if self.is_musig2:
+            assert peer_nonces is not None
+            sig = self._musig2_sign_for_peer("funding", "remote", bytes.fromhex(peer_nonces["funding"]),
+                                             self.commitment_sighash(tx), self.commitment_sighash_secp(tx))
+            htlc_sigs = {}
+            for hid, htx in htxs:
+                htlc_sigs[str(hid)] = self._musig2_sign_for_peer(
+                    "htlc", "remote", bytes.fromhex(peer_nonces["htlcs"][str(hid)]),
+                    self.htlc_sighash(htx), self.htlc_sighash_secp(htx)).hex()
+            return tx, sig, htlc_sigs
         sig = self.sign_pqc("funding", self.commitment_sighash(tx), self.commitment_sighash_secp(tx))
         htlc_sigs = {}
-        for hid, htx in sorted(self.htlc_txs("remote", tx, outs, rev_hash).items()):
+        for hid, htx in htxs:
             htlc_sigs[str(hid)] = self.sign_pqc("htlc", self.htlc_sighash(htx), self.htlc_sighash_secp(htx)).hex()
         return tx, sig, htlc_sigs
 
-    def verify_local_commitment(self, n, snap, sig, htlc_sigs):
+    def verify_local_commitment(self, n, snap, sig, htlc_sigs, local_pubnonces=None):
         rev_hash = self.keys.revocation_hash(n)
         tx, outs = self.commitment("local", n, snap, rev_hash)
-        if not self.verify_remote_pqc("funding", self.commitment_sighash(tx), sig, self.commitment_sighash_secp(tx)):
-            raise ValueError(f"bad signature for our commitment {n}")
         htxs = self.htlc_txs("local", tx, outs, rev_hash)
         if set(map(int, htlc_sigs)) != set(htxs):
             raise ValueError("HTLC signatures do not match the HTLC outputs")
+        if self.is_musig2:
+            assert local_pubnonces is not None
+            if not self._musig2_verify_from_peer("funding", "local", bytes.fromhex(local_pubnonces["funding"]),
+                                                 sig, self.commitment_sighash(tx), self.commitment_sighash_secp(tx)):
+                raise ValueError(f"bad MuSig2/SHRINCS signature for our commitment {n}")
+            for hid, htx in htxs.items():
+                if not self._musig2_verify_from_peer(
+                        "htlc", "local", bytes.fromhex(local_pubnonces["htlcs"][str(hid)]),
+                        bytes.fromhex(htlc_sigs[str(hid)]), self.htlc_sighash(htx), self.htlc_sighash_secp(htx)):
+                    raise ValueError(f"bad MuSig2/SHRINCS signature for HTLC {hid}")
+            return tx
+        if not self.verify_remote_pqc("funding", self.commitment_sighash(tx), sig, self.commitment_sighash_secp(tx)):
+            raise ValueError(f"bad signature for our commitment {n}")
         for hid, htx in htxs.items():
             if not self.verify_remote_pqc("htlc", self.htlc_sighash(htx), bytes.fromhex(htlc_sigs[str(hid)]),
                                           self.htlc_sighash_secp(htx)):
                 raise ValueError(f"bad signature for the HTLC transaction of HTLC {hid}")
         return tx
 
-    def signed_local_commitment(self, lc):
+    def signed_local_commitment(self, lc, *, stateless=False):
         """Our commitment from a stored local_commit, with both signatures. Signs it:
         a SHRINCS signature, so call only to broadcast."""
         rev_hash = self.keys.revocation_hash(lc["n"])
         tx, outs = self.commitment("local", lc["n"], lc["snap"], rev_hash)
-        local_sig = self.sign_pqc("funding", self.commitment_sighash(tx), self.commitment_sighash_secp(tx))
+        if self.is_musig2:
+            our_sn = bytes.fromhex(lc["musig2_secnonces"]["funding"])
+            agg_sig, our_sh, peer_sh = self._musig2_complete(
+                "funding", "local", our_sn, bytes.fromhex(lc["sig"]),
+                self.commitment_sighash(tx), self.commitment_sighash_secp(tx), stateless=stateless)
+            sh1, sh2 = (our_sh, peer_sh) if self.local_first() else (peer_sh, our_sh)
+            set_witness(tx, 0, [sh2, sh1, agg_sig], self.funding_info().leaves["pqc"])
+            return tx, outs
+        local_sig = self.sign_pqc("funding", self.commitment_sighash(tx), self.commitment_sighash_secp(tx), stateless=stateless)
         set_witness(tx, 0, self.funding_witness(local_sig, bytes.fromhex(lc["sig"])), self.funding_info().leaves["pqc"])
         return tx, outs
 
     def signed_htlc_tx(self, lc, htx, preimage=None):
         """Our HTLC transaction with the counterparty's stored signature and ours."""
-        remote_sig = bytes.fromhex(lc["htlc_sigs"][str(htx["htlc"]["id"])])
+        hid = str(htx["htlc"]["id"])
+        remote_sig = bytes.fromhex(lc["htlc_sigs"][hid])
+        if self.is_musig2:
+            our_sn = bytes.fromhex(lc["musig2_secnonces"]["htlcs"][hid])
+            agg_sig, our_sh, peer_sh = self._musig2_complete(
+                "htlc", "local", our_sn, remote_sig,
+                self.htlc_sighash(htx), self.htlc_sighash_secp(htx))
+            stack = [peer_sh, our_sh, agg_sig] + ([] if htx["offered"] else [preimage])
+            tx = CTransaction(htx["tx"])
+            set_witness(tx, 0, stack, htx["leaf"])
+            return tx
         local_sig = self.sign_pqc("htlc", self.htlc_sighash(htx), self.htlc_sighash_secp(htx))
         # timeout/success: holder is key 1, remote is key 2; preimage on top for success.
         stack = self.sig_stack_2(local_sig, remote_sig) + ([] if htx["offered"] else [preimage])
@@ -376,23 +527,47 @@ class Channel:
     def closing_fee(self, leaf_name):
         leaf = self.funding_info().leaves[leaf_name]
         tx = self.closing_tx(0)
-        return self.d["feerate"] * vsize_with(tx, [(dummy_sig_stack(leaf, 2, hybrid=self.is_hybrid and leaf_name == "pqc"), leaf)])
+        prop = self.proposal if leaf_name == "pqc" else "delving"
+        return self.d["feerate"] * vsize_with(tx, [(dummy_sig_stack(leaf, 2, proposal=prop), leaf)])
 
-    def closing_sign(self, tx, leaf_name):
+    def closing_sign(self, tx, leaf_name, *, musig2_secnonce=None, musig2_aggnonce=None):
         leaf = self.funding_info().leaves[leaf_name]
-        m = sighash(tx, [self.funding_txout()], 0, leaf)
+        m = sighash(tx, [self.funding_txout()], 0, leaf, proposal=self.proposal)
         if leaf_name == "pqc":
-            ms = sighash_secp(tx, [self.funding_txout()], 0, leaf) if self.is_hybrid else None
+            if self.is_musig2:
+                ms = sighash_secp(tx, [self.funding_txout()], 0, leaf)
+                _, ctx = self.musig2_ctx("funding")
+                psig = musig2.sign(musig2_secnonce, self.keys.secp["funding"].seckey, musig2_aggnonce, ctx, ms)
+                sh_sig = self.keys.shrincs["funding"].sign(m, ctx=HASHCOVER_CTX)
+                return psig + sh_sig
+            ms = sighash_secp(tx, [self.funding_txout()], 0, leaf) if self.is_hc_secp else None
             return self.sign_pqc("funding", m, ms)
         return self.keys.p521["funding_ecc"].sign(m) + bytes([SIGHASH_ALL])
 
-    def closing_verify(self, tx, leaf_name, sig):
+    def closing_verify(self, tx, leaf_name, sig, *, peer_pubnonce=None, musig2_aggnonce=None):
         leaf = self.funding_info().leaves[leaf_name]
-        m = sighash(tx, [self.funding_txout()], 0, leaf)
+        m = sighash(tx, [self.funding_txout()], 0, leaf, proposal=self.proposal)
         if leaf_name == "pqc":
-            ms = sighash_secp(tx, [self.funding_txout()], 0, leaf) if self.is_hybrid else None
+            if self.is_musig2:
+                ms = sighash_secp(tx, [self.funding_txout()], 0, leaf)
+                _, ctx = self.musig2_ctx("funding")
+                psig, sh_sig = sig[:MUSIG2_PSIG_SIZE], sig[MUSIG2_PSIG_SIZE:]
+                return (musig2.partial_sig_verify(psig, peer_pubnonce, self.pub("remote", "funding_secp"),
+                                                  musig2_aggnonce, ctx, ms)
+                        and verify_hashcover(self.pub("remote", "funding"), m, sh_sig))
+            ms = sighash_secp(tx, [self.funding_txout()], 0, leaf) if self.is_hc_secp else None
             return self.verify_remote_pqc("funding", m, sig, ms)
         return verify_ecc(self.pub("remote", "funding_ecc"), m, sig)
+
+    def closing_witness_musig2(self, tx, local_sig, remote_sig, musig2_aggnonce):
+        leaf = self.funding_info().leaves["pqc"]
+        ms = sighash_secp(tx, [self.funding_txout()], 0, leaf)
+        _, ctx = self.musig2_ctx("funding")
+        agg_sig = musig2.partial_sig_agg([local_sig[:MUSIG2_PSIG_SIZE], remote_sig[:MUSIG2_PSIG_SIZE]],
+                                         musig2_aggnonce, ctx, ms)
+        our_sh, peer_sh = local_sig[MUSIG2_PSIG_SIZE:], remote_sig[MUSIG2_PSIG_SIZE:]
+        sh1, sh2 = (our_sh, peer_sh) if self.local_first() else (peer_sh, our_sh)
+        return [sh2, sh1, agg_sig]
 
 
 def build_sweep(inputs, dest_spk, feerate):
@@ -401,20 +576,22 @@ def build_sweep(inputs, dest_spk, feerate):
     Each input is a dict: txid (hex), vout, txout (CTxOut), leaf, sequence,
     signer (sighash[, sighash_secp] -> witness signature stack items or bytes),
     top (elements pushed above the signature(s), such as a preimage), and
-    optionally cltv and hybrid (bool)."""
+    optionally cltv, proposal, and hybrid (bool)."""
     tx = CTransaction()
     tx.version = 2
     tx.vin = [CTxIn(COutPoint(int(i["txid"], 16), i["vout"]), nSequence=i["sequence"]) for i in inputs]
     tx.nLockTime = max([i.get("cltv", 0) for i in inputs])
     total = sum(i["txout"].nValue for i in inputs)
     tx.vout = [CTxOut(0, dest_spk)]
-    fee = feerate * vsize_with(tx, [(dummy_sig_stack(i["leaf"], 1, hybrid=i.get("hybrid", False)) + i["top"], i["leaf"]) for i in inputs])
+    fee = feerate * vsize_with(
+        tx, [(dummy_sig_stack(i["leaf"], 1, proposal=i.get("proposal", "delving")) + i["top"], i["leaf"]) for i in inputs])
     if total - fee < DUST_LIMIT:
         raise ValueError(f"sweep of {total} sat cannot pay its fee of {fee} sat")
     tx.vout[0].nValue = total - fee
     spent = [i["txout"] for i in inputs]
     for n, i in enumerate(inputs):
-        m = sighash(tx, spent, n, i["leaf"])
+        prop = i.get("proposal", "delving")
+        m = sighash(tx, spent, n, i["leaf"], proposal=prop)
         if i.get("hybrid"):
             sig_items = i["signer"](m, sighash_secp(tx, spent, n, i["leaf"]))
         else:
@@ -422,4 +599,3 @@ def build_sweep(inputs, dest_spk, feerate):
             sig_items = list(s) if isinstance(s, (list, tuple)) else [s]
         set_witness(tx, n, sig_items + i["top"], i["leaf"])
     return tx
-

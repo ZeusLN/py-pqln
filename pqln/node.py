@@ -17,10 +17,17 @@ import secrets
 import traceback
 
 from . import channel as chanmod
+from . import musig2
 from .chain import BitcoinRPC, RPCError
-from .channel import DUST_LIMIT, Channel, build_sweep, other
-from .fw import SIGHASH_ALL, tx_from_hex
-from .fw import CTxOut
+from .channel import DUST_LIMIT, PROPOSALS, Channel, build_sweep, other
+from .fw import (
+    KEY_TYPE_HYBRID,
+    KEY_TYPE_HYBRID_SECP256K1,
+    KEY_TYPE_SHRINCS,
+    SIGHASH_ALL,
+    CTxOut,
+    tx_from_hex,
+)
 from .keys import ChannelKeys, _atomic_write
 from .wallet import PqWallet
 
@@ -177,23 +184,42 @@ class ChannelRuntime:
 
     # ---------------------------------------------------------------- opening
     def check_keys(self, keys, proposal="delving"):
-        if proposal in ("hashcover", "hashcover-hybrid"):
+        if proposal in ("hashcover", "hashcover-hybrid", "hashcover-musig2"):
+            secp_len = 33 if proposal == "hashcover-musig2" else 32
             for role in ("funding", "htlc", "delayed", "payment", "revocation"):
                 k = bytes.fromhex(keys[role])
                 if len(k) != 48:
                     raise ProtocolError(f"bad HashCover SHRINCS {role} key")
-                if proposal == "hashcover-hybrid":
+                if proposal in ("hashcover-hybrid", "hashcover-musig2"):
                     sk = bytes.fromhex(keys[f"{role}_secp"])
-                    if len(sk) != 32:
+                    if len(sk) != secp_len:
                         raise ProtocolError(f"bad HashCover secp256k1 {role}_secp key")
             return
+        expected = {
+            "delving": (49, KEY_TYPE_SHRINCS),
+            "delving-0x03": (115, KEY_TYPE_HYBRID),
+            "delving-0x07": (147, KEY_TYPE_HYBRID_SECP256K1),
+        }[proposal]
         for role in ("funding", "htlc", "delayed", "payment", "revocation"):
             k = bytes.fromhex(keys[role])
-            if len(k) != 49 or k[0] != 0x01:
-                raise ProtocolError(f"bad SHRINCS {role} key")
+            if len(k) != expected[0] or k[0] != expected[1]:
+                raise ProtocolError(f"bad {proposal} {role} key")
         for role in ("funding_ecc", "payment_ecc"):
             if len(bytes.fromhex(keys[role])) != 66:
                 raise ProtocolError(f"bad P-521 {role} key")
+
+    def alloc_musig2_nonces(self, n, htlc_ids):
+        """Generate and store fresh MuSig2 (secnonce, pubnonce) pairs for our local commitment n."""
+        sn_f, pn_f = self.ch.musig2_gen_nonce("funding", "local")
+        sec = {"funding": sn_f.hex(), "htlcs": {}}
+        pub = {"funding": pn_f.hex(), "htlcs": {}}
+        for hid in htlc_ids:
+            sn_h, pn_h = self.ch.musig2_gen_nonce("htlc", "local")
+            sec["htlcs"][str(hid)] = sn_h.hex()
+            pub["htlcs"][str(hid)] = pn_h.hex()
+        self.d.setdefault("pending_musig2", {})[str(n)] = {"sec": sec, "pub": pub}
+        self.save()
+        return pub
 
     async def cmd_open(self, funding_sat):
         d = self.d
@@ -202,7 +228,8 @@ class ChannelRuntime:
         d["local_keys"] = self.keys.public(proposal)
         self.save()
         await self.send({
-            "type": "open_channel", "proposal": proposal, "funding_sat": funding_sat, "feerate": d["feerate"],
+            "type": "open_channel", "proposal": proposal, "truc": bool(d.get("truc", False)),
+            "funding_sat": funding_sat, "feerate": d["feerate"],
             "dust_limit": d["dust_limit"], "to_self_delay": d["remote_delay"], "keys": d["local_keys"],
             "first_revocation_hash": self.keys.revocation_hash(0).hex(),
         })
@@ -217,7 +244,6 @@ class ChannelRuntime:
         address = self.rpc.decodescript(spk.hex())["address"]
         pqw = self.node.pq_wallet if self.node.pq_funding else None
         if pqw:
-            # Funded from the P2MR wallet: the inputs are signed with SHRINCS.
             ftx, fspent = pqw.fund([CTxOut(funding_sat, spk)], d["feerate"])
             unsigned = ftx.serialize().hex()
             d.update(funding_txid=ftx.txid_hex, funding_vout=0, funding_unsigned=unsigned, funding_source="p2mr",
@@ -231,16 +257,24 @@ class ChannelRuntime:
             d.update(funding_txid=tx["txid"], funding_vout=vout, funding_unsigned=unsigned, funding_source="core_wallet")
         d["snap"] = {"bal": {"opener": funding_sat * 1000, "accepter": 0}, "htlcs": [], "next_htlc_id": 0}
 
-        rtx, sig, _ = self.ch.sign_remote_commitment(0, d["snap"], bytes.fromhex(d["remote_rev_hashes"]["0"]))
+        peer_nonces = {"funding": acc["musig2_funding_nonce"], "htlcs": {}} if self.ch.is_musig2 else None
+        rtx, sig, _ = self.ch.sign_remote_commitment(0, d["snap"], bytes.fromhex(d["remote_rev_hashes"]["0"]), peer_nonces=peer_nonces)
         self.record_remote_commit(rtx, 0, d["snap"])
         d["remote_commit_txid"] = rtx.txid_hex
         d["remote_n"] = 0
+        fc_msg = {"type": "funding_created", "funding_txid": d["funding_txid"], "funding_vout": vout, "sig": sig.hex()}
+        if self.ch.is_musig2:
+            pub0 = self.alloc_musig2_nonces(0, [])
+            fc_msg["musig2_funding_nonce"] = pub0["funding"]
         self.save()
-        await self.send({"type": "funding_created", "funding_txid": d["funding_txid"], "funding_vout": vout, "sig": sig.hex()})
+        await self.send(fc_msg)
 
         fs = await self.recv("funding_signed")
-        ltx = self.ch.verify_local_commitment(0, d["snap"], bytes.fromhex(fs["sig"]), {})
-        self.set_local_commit(0, d["snap"], fs["sig"], {}, ltx)
+        pending0 = d.get("pending_musig2", {}).pop("0", None) if self.ch.is_musig2 else None
+        ltx = self.ch.verify_local_commitment(0, d["snap"], bytes.fromhex(fs["sig"]), {},
+                                              local_pubnonces=pending0["pub"] if pending0 else None)
+        self.set_local_commit(0, d["snap"], fs["sig"], {}, ltx,
+                              musig2_secnonces=pending0["sec"] if pending0 else None)
         d["state"] = "AWAITING_FUNDING"
         self.save()
 
@@ -260,28 +294,40 @@ class ChannelRuntime:
     async def flow_accept(self, msg):
         d = self.d
         proposal = msg.get("proposal", "delving")
-        if proposal not in ("delving", "hashcover", "hashcover-hybrid"):
+        if proposal not in PROPOSALS:
             raise ProtocolError(f"unknown proposal {proposal}")
         if proposal != self.node.proposal:
             raise ProtocolError(f"proposal mismatch: peer offered {proposal}, node runs {self.node.proposal}")
+        truc = bool(msg.get("truc", False))
+        if truc != self.node.truc:
+            raise ProtocolError(f"truc mismatch: peer offered {truc}, node runs {self.node.truc}")
         self.check_keys(msg["keys"], proposal)
         if msg["funding_sat"] < 20_000:
             raise ProtocolError("funding too small")
         d["proposal"] = proposal
+        d["truc"] = truc
         await self.load_keys()
         d.update(funding_sat=msg["funding_sat"], feerate=msg["feerate"], dust_limit=msg["dust_limit"],
                  local_delay=msg["to_self_delay"], remote_delay=self.node.delay, min_depth=self.node.min_depth,
                  remote_keys=msg["keys"], local_keys=self.keys.public(proposal),
                  remote_rev_hashes={"0": msg["first_revocation_hash"]})
+        acc_msg = {"type": "accept_channel", "to_self_delay": d["remote_delay"], "minimum_depth": d["min_depth"],
+                   "keys": d["local_keys"], "first_revocation_hash": self.keys.revocation_hash(0).hex()}
+        if self.ch.is_musig2:
+            pub0 = self.alloc_musig2_nonces(0, [])
+            acc_msg["musig2_funding_nonce"] = pub0["funding"]
         self.save()
-        await self.send({"type": "accept_channel", "to_self_delay": d["remote_delay"], "minimum_depth": d["min_depth"],
-                         "keys": d["local_keys"], "first_revocation_hash": self.keys.revocation_hash(0).hex()})
+        await self.send(acc_msg)
         fc = await self.recv("funding_created")
         d.update(funding_txid=fc["funding_txid"], funding_vout=fc["funding_vout"])
         d["snap"] = {"bal": {"opener": d["funding_sat"] * 1000, "accepter": 0}, "htlcs": [], "next_htlc_id": 0}
-        ltx = self.ch.verify_local_commitment(0, d["snap"], bytes.fromhex(fc["sig"]), {})
-        self.set_local_commit(0, d["snap"], fc["sig"], {}, ltx)
-        rtx, sig, _ = self.ch.sign_remote_commitment(0, d["snap"], bytes.fromhex(d["remote_rev_hashes"]["0"]))
+        pending0 = d.get("pending_musig2", {}).pop("0", None) if self.ch.is_musig2 else None
+        ltx = self.ch.verify_local_commitment(0, d["snap"], bytes.fromhex(fc["sig"]), {},
+                                              local_pubnonces=pending0["pub"] if pending0 else None)
+        self.set_local_commit(0, d["snap"], fc["sig"], {}, ltx,
+                              musig2_secnonces=pending0["sec"] if pending0 else None)
+        peer_nonces = {"funding": fc["musig2_funding_nonce"], "htlcs": {}} if self.ch.is_musig2 else None
+        rtx, sig, _ = self.ch.sign_remote_commitment(0, d["snap"], bytes.fromhex(d["remote_rev_hashes"]["0"]), peer_nonces=peer_nonces)
         self.record_remote_commit(rtx, 0, d["snap"])
         d["remote_commit_txid"] = rtx.txid_hex
         d["remote_n"] = 0
@@ -304,8 +350,10 @@ class ChannelRuntime:
         self.d.setdefault("remote_commits", {})[tx.txid_hex] = {
             "n": n, "snap": copy.deepcopy(snap), "rev_hash": self.d["remote_rev_hashes"][str(n)]}
 
-    def set_local_commit(self, n, snap, sig, htlc_sigs, tx):
+    def set_local_commit(self, n, snap, sig, htlc_sigs, tx, musig2_secnonces=None):
         lc = {"n": n, "snap": copy.deepcopy(snap), "sig": sig, "htlc_sigs": htlc_sigs, "txid": tx.txid_hex}
+        if musig2_secnonces is not None:
+            lc["musig2_secnonces"] = musig2_secnonces
         self.d["local_commit"] = lc
         self.d.setdefault("local_history", {})[str(n)] = lc
         self.d["local_n"] = n
@@ -356,17 +404,32 @@ class ChannelRuntime:
 
     async def sign_and_send_commitment(self, snap):
         rn = self.d["remote_n"] + 1
-        rtx, sig, htlc_sigs = await asyncio.to_thread(self.ch.sign_remote_commitment, rn, snap, self.remote_rev_hash(rn))
+        peer_nonces = None
+        if self.ch.is_musig2:
+            _, outs = self.ch.commitment("remote", rn, snap, self.remote_rev_hash(rn))
+            htlc_ids = [o["htlc"]["id"] for o in outs if o["kind"] == "htlc"]
+            await self.send({"type": "musig2_nonce_req", "n": rn, "htlc_ids": htlc_ids})
+            res = await self.recv("musig2_nonce_res")
+            peer_nonces = {"funding": res["funding"], "htlcs": res["htlcs"]}
+        rtx, sig, htlc_sigs = await asyncio.to_thread(
+            self.ch.sign_remote_commitment, rn, snap, self.remote_rev_hash(rn), peer_nonces)
         self.record_remote_commit(rtx, rn, snap)
         self.save()
         await self.send({"type": "commitment_signed", "sig": sig.hex(), "htlc_sigs": htlc_sigs})
+
+    async def answer_musig2_nonce_req(self, req):
+        pub = self.alloc_musig2_nonces(req["n"], req["htlc_ids"])
+        await self.send({"type": "musig2_nonce_res", "n": req["n"], "funding": pub["funding"], "htlcs": pub["htlcs"]})
 
     async def accept_commitment_and_revoke(self, snap, cs):
         d = self.d
         ln = d["local_n"] + 1
         sig = bytes.fromhex(cs["sig"])
-        tx = self.ch.verify_local_commitment(ln, snap, sig, cs["htlc_sigs"])
-        self.set_local_commit(ln, snap, cs["sig"], cs["htlc_sigs"], tx)
+        pending = d.get("pending_musig2", {}).pop(str(ln), None) if self.ch.is_musig2 else None
+        tx = self.ch.verify_local_commitment(ln, snap, sig, cs["htlc_sigs"],
+                                             local_pubnonces=pending["pub"] if pending else None)
+        self.set_local_commit(ln, snap, cs["sig"], cs["htlc_sigs"], tx,
+                              musig2_secnonces=pending["sec"] if pending else None)
         d["snap"] = copy.deepcopy(snap)
         self.save()
         await self.send({"type": "revoke_and_ack", "secret": self.keys.per_commitment_secret(ln - 1).hex(),
@@ -383,13 +446,19 @@ class ChannelRuntime:
         await self.sign_and_send_commitment(snap)
         self.process_raa(await self.recv("revoke_and_ack"))
         self.save()
+        if self.ch.is_musig2:
+            await self.answer_musig2_nonce_req(await self.recv("musig2_nonce_req"))
         await self.accept_commitment_and_revoke(snap, await self.recv("commitment_signed"))
         self.after_round(updates, self.me)
 
     async def respond_round(self, first):
         updates = [first]
         while True:
-            m = await self.recv("update_add_htlc", "update_fulfill_htlc", "update_fail_htlc", "commitment_signed")
+            m = await self.recv("update_add_htlc", "update_fulfill_htlc", "update_fail_htlc",
+                                "musig2_nonce_req", "commitment_signed")
+            if m["type"] == "musig2_nonce_req":
+                await self.answer_musig2_nonce_req(m)
+                continue
             if m["type"] == "commitment_signed":
                 break
             updates.append(m)
@@ -458,16 +527,24 @@ class ChannelRuntime:
         d["shutdown"] = {self.me: self.wallet_spk()}
         d["state"] = "SHUTDOWN"
         self.save()
-        await self.send({"type": "shutdown", "scriptpubkey": d["shutdown"][self.me]})
+        sd_msg = {"type": "shutdown", "scriptpubkey": d["shutdown"][self.me]}
+        our_sn = our_pn = peer_pn = aggnonce = None
+        if self.ch.is_musig2:
+            our_sn, our_pn = self.ch.musig2_gen_nonce("funding")
+            sd_msg["musig2_nonce"] = our_pn.hex()
+        await self.send(sd_msg)
         m = await self.recv("shutdown")
         d["shutdown"][self.them] = m["scriptpubkey"]
+        if self.ch.is_musig2:
+            peer_pn = bytes.fromhex(m["musig2_nonce"])
+            aggnonce = musig2.nonce_agg([our_pn, peer_pn])
         fee = self.ch.closing_fee(leaf)
         tx = self.ch.closing_tx(fee)
-        sig = self.ch.closing_sign(tx, leaf)
+        sig = self.ch.closing_sign(tx, leaf, musig2_secnonce=our_sn, musig2_aggnonce=aggnonce)
         self.save()
         await self.send({"type": "closing_signed", "fee_sat": fee, "leaf": leaf, "sig": sig.hex()})
         m = await self.recv("closing_signed")
-        return self.finish_close(tx, leaf, sig, bytes.fromhex(m["sig"]))
+        return self.finish_close(tx, leaf, sig, bytes.fromhex(m["sig"]), peer_pubnonce=peer_pn, musig2_aggnonce=aggnonce)
 
     async def respond_close(self, msg):
         d = self.d
@@ -476,7 +553,14 @@ class ChannelRuntime:
         d["shutdown"] = {self.them: msg["scriptpubkey"], self.me: self.wallet_spk()}
         d["state"] = "SHUTDOWN"
         self.save()
-        await self.send({"type": "shutdown", "scriptpubkey": d["shutdown"][self.me]})
+        sd_msg = {"type": "shutdown", "scriptpubkey": d["shutdown"][self.me]}
+        our_sn = our_pn = peer_pn = aggnonce = None
+        if self.ch.is_musig2:
+            our_sn, our_pn = self.ch.musig2_gen_nonce("funding")
+            peer_pn = bytes.fromhex(msg["musig2_nonce"])
+            aggnonce = musig2.nonce_agg([our_pn, peer_pn])
+            sd_msg["musig2_nonce"] = our_pn.hex()
+        await self.send(sd_msg)
         cs = await self.recv("closing_signed")
         leaf = cs["leaf"]
         fee = self.ch.closing_fee(leaf)
@@ -484,22 +568,41 @@ class ChannelRuntime:
             raise ProtocolError(f"closing fee {cs['fee_sat']}, expected {fee}")
         tx = self.ch.closing_tx(fee)
         their = bytes.fromhex(cs["sig"])
-        if not self.ch.closing_verify(tx, leaf, their):
+        if not self.ch.closing_verify(tx, leaf, their, peer_pubnonce=peer_pn, musig2_aggnonce=aggnonce):
             raise ProtocolError("bad closing signature")
-        sig = self.ch.closing_sign(tx, leaf)
-        res = self.finish_close(tx, leaf, sig, their)
+        sig = self.ch.closing_sign(tx, leaf, musig2_secnonce=our_sn, musig2_aggnonce=aggnonce)
+        res = self.finish_close(tx, leaf, sig, their, peer_pubnonce=peer_pn, musig2_aggnonce=aggnonce)
         await self.send({"type": "closing_signed", "fee_sat": fee, "leaf": leaf, "sig": sig.hex()})
         return res
 
-    def finish_close(self, tx, leaf, local_sig, remote_sig):
-        if not self.ch.closing_verify(tx, leaf, remote_sig):
+    def finish_close(self, tx, leaf, local_sig, remote_sig, *, peer_pubnonce=None, musig2_aggnonce=None):
+        if not self.ch.closing_verify(tx, leaf, remote_sig, peer_pubnonce=peer_pubnonce, musig2_aggnonce=musig2_aggnonce):
             raise ProtocolError("bad closing signature")
-        chanmod.set_witness(tx, 0, self.ch.funding_witness(local_sig, remote_sig), self.ch.funding_info().leaves[leaf])
+        if self.ch.is_musig2 and leaf == "pqc":
+            wit = self.ch.closing_witness_musig2(tx, local_sig, remote_sig, musig2_aggnonce)
+        else:
+            wit = self.ch.funding_witness(local_sig, remote_sig)
+        chanmod.set_witness(tx, 0, wit, self.ch.funding_info().leaves[leaf])
         txid = self.broadcast(tx, "closing")
         self.d["state"] = "CLOSING"
         self.d["closing_txid"] = txid
         self.save()
         return {"closing_txid": txid, "leaf": leaf, "vsize": tx.get_vsize()}
+
+    def broadcast_truc_package(self, commit_tx, outs, what):
+        """Broadcast a 0-fee v3 TRUC commitment together with a v3 P2A CPFP child via submitpackage."""
+        anchor_vout = next(i for i, o in enumerate(outs) if o["kind"] == "anchor")
+        child = self.node.pq_wallet.build_cpfp_truc(commit_tx, anchor_vout, self.d["feerate"])
+        res = self.rpc.call("submitpackage", [commit_tx.serialize().hex(), child.serialize().hex()], wallet=False)
+        if res.get("package_msg") != "success":
+            raise ProtocolError(f"TRUC submitpackage failed: {res}")
+        log.info("broadcast TRUC package %s: parent %s (%d vB) + CPFP %s (%d vB)",
+                 what, commit_tx.txid_hex, commit_tx.get_vsize(), child.txid_hex, child.get_vsize())
+        self.d.setdefault("broadcasts", []).append({
+            "what": what, "txid": commit_tx.txid_hex, "vsize": commit_tx.get_vsize(),
+            "cpfp_txid": child.txid_hex, "cpfp_vsize": child.get_vsize(),
+        })
+        return commit_tx.txid_hex, child.txid_hex, child.get_vsize()
 
     def broadcast(self, tx, what):
         hexed = tx.serialize().hex()
@@ -514,21 +617,33 @@ class ChannelRuntime:
         return txid
 
     # ---------------------------------------------------------------- unilateral
-    async def cmd_forceclose(self):
-        tx, _ = await asyncio.to_thread(self.ch.signed_local_commitment, self.d["local_commit"])
-        txid = self.broadcast(tx, f"commitment {self.d['local_commit']['n']}")
+    async def cmd_forceclose(self, mode=None):
+        stateless = mode in (True, "true", "stateless")
+        tx, outs = await asyncio.to_thread(self.ch.signed_local_commitment, self.d["local_commit"], stateless=stateless)
+        label = f"commitment {self.d['local_commit']['n']}" + (" (stateless)" if stateless else "")
+        res = {"txid": tx.txid_hex, "n": self.d["local_commit"]["n"], "vsize": tx.get_vsize(), "stateless": stateless}
+        if self.ch.truc:
+            txid, cpfp_txid, cpfp_vb = await asyncio.to_thread(self.broadcast_truc_package, tx, outs, label)
+            res.update(txid=txid, cpfp_txid=cpfp_txid, cpfp_vsize=cpfp_vb)
+        else:
+            res["txid"] = self.broadcast(tx, label)
         self.d["state"] = "FORCE_CLOSING"
         self.save()
-        return {"txid": txid, "n": self.d["local_commit"]["n"], "vsize": tx.get_vsize()}
+        return res
 
     async def cmd_cheat(self, n):
         """Broadcast our revoked commitment n. For demonstrating the penalty only."""
         lc = self.d["local_history"][str(n)]
-        tx, _ = await asyncio.to_thread(self.ch.signed_local_commitment, lc)
-        txid = self.broadcast(tx, f"REVOKED commitment {n}")
+        tx, outs = await asyncio.to_thread(self.ch.signed_local_commitment, lc)
+        res = {"txid": tx.txid_hex, "n": n, "vsize": tx.get_vsize()}
+        if self.ch.truc:
+            txid, cpfp_txid, cpfp_vb = await asyncio.to_thread(self.broadcast_truc_package, tx, outs, f"REVOKED commitment {n}")
+            res.update(txid=txid, cpfp_txid=cpfp_txid, cpfp_vsize=cpfp_vb)
+        else:
+            res["txid"] = self.broadcast(tx, f"REVOKED commitment {n}")
         self.d["state"] = "FORCE_CLOSING"
         self.save()
-        return {"txid": txid, "n": n, "vsize": tx.get_vsize()}
+        return res
 
     def local_commit_by_txid(self, txid):
         for lc in self.d.get("local_history", {}).values():
@@ -593,11 +708,18 @@ class ChannelRuntime:
         self.d["state"] = "CLOSING"
 
     def penalize(self, rc, txid):
+        if self.ch.truc and self.confirmations(txid) < 1:
+            # TRUC v3 parent already has the cheater's CPFP child in the mempool; sweep once confirmed.
+            self.add_job({"kind": "penalty", "parent": txid, "rc_n": rc["n"]})
+            self.d["state"] = "CLOSING"
+            return
         secret = bytes.fromhex(self.d["remote_secrets"][str(rc["n"])])
         tx, outs = self.ch.commitment("remote", rc["n"], rc["snap"], bytes.fromhex(rc["rev_hash"]))
         assert tx.txid_hex == txid
         inputs = []
         for i, o in enumerate(outs):
+            if o["kind"] == "anchor":
+                continue
             if o["kind"] == "to_remote":
                 inputs.append(self.sweep_input(txid, i, tx.vout[i], o["tree"].leaves["pqc"], "payment"))
             else:
@@ -606,14 +728,15 @@ class ChannelRuntime:
         stxid = self.broadcast(sweep, f"penalty for revoked commitment {rc['n']}")
         self.d["penalty_txid"] = stxid
         self.d["state"] = "CLOSED"
+        return stxid
 
     def sweep_input(self, txid, vout, txout, leaf, role, top=(), sequence=SEQUENCE_RBF, cltv=0):
-        if self.ch.is_hybrid:
+        if self.ch.is_hc_secp:
             signer = lambda m, ms: self.ch.sig_stack_1(self.ch.sign_pqc(role, m, ms))
         else:
             signer = lambda m: self.ch.sign_pqc(role, m)
         return {"txid": txid, "vout": vout, "txout": txout, "leaf": leaf, "sequence": sequence, "top": list(top),
-                "cltv": cltv, "hybrid": self.ch.is_hybrid, "signer": signer}
+                "cltv": cltv, "proposal": self.ch.proposal, "hybrid": self.ch.is_hc_secp, "signer": signer}
 
     def confirmations(self, txid):
         try:
@@ -628,7 +751,7 @@ class ChannelRuntime:
             if job["done"]:
                 continue
             conf = self.confirmations(job["parent"])
-            if conf >= 1 and self.rpc.gettxout(job["parent"], job.get("vout", 0), True) is None:
+            if job["kind"] != "penalty" and conf >= 1 and self.rpc.gettxout(job["parent"], job.get("vout", 0), True) is None:
                 job["done"] = True
                 job["txid"] = None
                 job["note"] = "spent by another transaction"
@@ -637,7 +760,10 @@ class ChannelRuntime:
             if conf < max(1, job.get("csv", 0)) or height < job.get("cltv", 0):
                 continue
             try:
-                job["txid"] = await asyncio.to_thread(self.run_job, job)
+                res_txid = await asyncio.to_thread(self.run_job, job)
+                if res_txid is None:
+                    continue
+                job["txid"] = res_txid
                 job["done"] = True
                 changed = True
             except Exception as e:
@@ -677,6 +803,9 @@ class ChannelRuntime:
             txout = tx_from_hex(self.rpc.getrawtransaction(job["parent"])).vout[0]
             inp = self.sweep_input(job["parent"], 0, txout, tree.leaves["delayed"], "delayed", sequence=self.d["local_delay"])
             return self.broadcast(build_sweep([inp], dest, feerate), "HTLC output sweep")
+        if k == "penalty":
+            rc = [r for r in self.d["remote_commits"].values() if r["n"] == job["rc_n"]][0]
+            return self.penalize(rc, job["parent"])
         rc = [r for r in self.d["remote_commits"].values() if r["n"] == job["rc_n"]][0]
         tx, outs = ch.commitment("remote", rc["n"], rc["snap"], bytes.fromhex(rc["rev_hash"]))
         o = outs[job["vout"]]
@@ -685,7 +814,10 @@ class ChannelRuntime:
             return self.broadcast(build_sweep([inp], dest, feerate), "to_remote sweep")
         if k == "remote_htlc_success":
             ph = o["htlc"]["payment_hash"]
-            pre = self.d.get("preimages", {}).get(ph) or self.node.invoices.get(ph, {}).get("preimage")
+            inv = self.node.invoices.get(ph, {})
+            if inv.get("auto_claim") is False:
+                return None
+            pre = self.d.get("preimages", {}).get(ph) or inv.get("preimage")
             if pre is None:
                 raise ValueError("no preimage")
             inp = self.sweep_input(job["parent"], job["vout"], tx.vout[job["vout"]], o["tree"].leaves["success"], "htlc", top=[bytes.fromhex(pre)])
@@ -701,7 +833,7 @@ class ChannelRuntime:
         snap = d.get("snap", {"bal": {"opener": 0, "accepter": 0}, "htlcs": []})
         return {
             "channel_id": d["channel_id"], "peer_id": d["peer_id"], "state": d["state"],
-            "proposal": d.get("proposal", "delving"),
+            "proposal": d.get("proposal", "delving"), "truc": bool(d.get("truc", False)),
             "is_opener": d["is_opener"], "capacity_sat": d.get("funding_sat"),
             "local_msat": snap["bal"][self.me], "remote_msat": snap["bal"][self.them],
             "htlcs": snap["htlcs"], "local_n": d.get("local_n"), "remote_n": d.get("remote_n"),
@@ -734,6 +866,7 @@ class Node:
         self.min_depth = args.min_depth
         self.poll = args.poll
         self.proposal = args.proposal
+        self.truc = args.truc
         self.pq_funding = args.pq_wallet
         self.pq_wallet = PqWallet(self.seed, os.path.join(self.datadir, "keys"), self.rpc, proposal=self.proposal)
         self.peers = {}
@@ -773,7 +906,7 @@ class Node:
     async def control(self, method, params):
         if method == "getinfo":
             return {"node_id": self.node_id, "network": self.network, "proposal": self.proposal,
-                    "peer_port": self.peer_port, "height": self.rpc.getblockcount(),
+                    "truc": self.truc, "peer_port": self.peer_port, "height": self.rpc.getblockcount(),
                     "peers": list(self.peers), "channels": len(self.channels)}
         if method == "connect":
             host, port = params
@@ -791,7 +924,7 @@ class Node:
                 raise ProtocolError("peer not connected")
             cid = secrets.token_hex(32)
             rt = ChannelRuntime(self, {"channel_id": cid, "peer_id": peer_id, "is_opener": True,
-                                       "proposal": self.proposal,
+                                       "proposal": self.proposal, "truc": self.truc,
                                        "chan_index": self.next_index(), "state": "OPENING",
                                        "funding_sat": int(funding_sat), "feerate": self.feerate,
                                        "dust_limit": DUST_LIMIT, "remote_delay": self.delay})
@@ -805,10 +938,13 @@ class Node:
             return [rt.summary() for rt in self.channels.values()]
         if method == "invoice":
             amount_msat = params[0]
-            hold = len(params) > 1 and params[1] in (True, "true", "hold")
+            mode = params[1] if len(params) > 1 else None
+            hold = mode in (True, "true", "hold", "expire")
+            auto_claim = mode != "expire"
             preimage = secrets.token_bytes(32)
             ph = sha256(preimage).hex()
-            self.invoices[ph] = {"preimage": preimage.hex(), "amount_msat": int(amount_msat), "status": "unpaid", "hold": hold}
+            self.invoices[ph] = {"preimage": preimage.hex(), "amount_msat": int(amount_msat),
+                                 "status": "unpaid", "hold": hold, "auto_claim": auto_claim}
             self.save_invoices()
             return {"invoice": f"pqln:{self.node_id}:{int(amount_msat)}:{ph}", "payment_hash": ph}
         if method == "pay":
@@ -825,11 +961,18 @@ class Node:
             preimage = await asyncio.wait_for(fut, 600)
             return {"preimage": preimage, "payment_hash": ph, "channel_id": rt.d["channel_id"]}
         if method == "payasync":
-            # Add the HTLC and return without waiting for the payee (for hold invoices).
+            # Add the HTLC and return without waiting for the payee (for hold/expire invoices).
+            # Usage: payasync <invoice> [channel_id] [cltv_delta]
             _, node_id, amount_msat, ph = params[0].split(":")
-            rt, = [rt for rt in self.channels.values() if rt.d["peer_id"] == node_id and rt.d["state"] == "NORMAL"][:1]
+            cid_prefix = params[1] if len(params) > 1 and params[1] else None
+            delta = int(params[2]) if len(params) > 2 else CLTV_DELTA
+            rts = [rt for rt in self.channels.values() if rt.d["peer_id"] == node_id and rt.d["state"] == "NORMAL"
+                   and (not cid_prefix or rt.d["channel_id"].startswith(cid_prefix))]
+            if not rts:
+                raise ProtocolError("no NORMAL channel with the payee")
+            rt = rts[0]
             self.payments[ph] = asyncio.get_running_loop().create_future()
-            cltv = self.rpc.getblockcount() + CLTV_DELTA
+            cltv = self.rpc.getblockcount() + delta
             hid = await rt.command("pay", int(amount_msat), ph, cltv)
             return {"htlc_id": hid, "cltv_expiry": cltv, "channel_id": rt.d["channel_id"]}
         if method in ("close", "forceclose", "cheat"):
@@ -931,8 +1074,10 @@ def main():
     p.add_argument("--delay", type=int, default=6, help="to_self_delay we ask of the peer")
     p.add_argument("--min-depth", type=int, default=1)
     p.add_argument("--poll", type=float, default=1.0)
-    p.add_argument("--proposal", default="delving", choices=["delving", "hashcover", "hashcover-hybrid"],
-                   help="P2MR soft-fork proposal: delving (0xc2/0xc4), hashcover (0xc0 SHRINCS), or hashcover-hybrid (0xc0 SHRINCS+secp256k1)")
+    p.add_argument("--proposal", default="delving", choices=list(PROPOSALS),
+                   help="P2MR proposal: delving, delving-0x03, delving-0x07, hashcover, hashcover-hybrid, hashcover-musig2")
+    p.add_argument("--truc", action="store_true",
+                   help="use zero-fee TRUC (v3) commitments with a 0-sat P2A anchor, CPFP-bumped via submitpackage")
     p.add_argument("--pq-wallet", action="store_true",
                    help="fund channels from the node's P2MR address and close and sweep to it, so no secp256k1 signature is used")
     args = p.parse_args()

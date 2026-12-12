@@ -1,25 +1,31 @@
-"""A one-address P2MR wallet, so a channel can be funded without a secp256k1-only spend.
+"""A one-address P2MR wallet, so channels can be funded and CPFP-bumped with P2MR coins.
 
-- Delving: 2-leaf P2MR tree: `<SHRINCS key> CHECKSIG` (0xc2) and `<P-521 key> CHECKSIG` (0xc4, unused).
-- HashCover: single-leaf 0xc0 P2MR tree: `<SHRINCS key> OP_CHECKSHRINCS` (1-byte control block 0xc1).
-- HashCover hybrid: single-leaf 0xc0 P2MR tree: `<secp_32> OP_CHECKSIGVERIFY <SHRINCS_48> OP_CHECKSHRINCS`
-  (1-byte control block 0xc1, requires both a BIP 340 and a SHRINCS signature).
+- Delving (0x01 / 0x03 / 0x07): 2-leaf P2MR tree (0xc2 PQC leaf + 0xc4 P-521 leaf).
+- HashCover: single-leaf 0xc0 P2MR tree: `<SHRINCS_48> OP_CHECKSHRINCS` (ctrl = 0xc1).
+- HashCover hybrid / MuSig2: single-leaf 0xc0 P2MR tree:
+  `<secp_32> OP_CHECKSIGVERIFY <SHRINCS_48> OP_CHECKSHRINCS` (ctrl = 0xc1).
 
 Coins are found with bitcoind's `scantxoutset`, so only confirmed coins count.
 Inputs are signed through the SHRINCS leaf with a counter-persisted key."""
 import hashlib
 import os
+import time
 
 from . import scripts, scripts_hashcover, scripts_hashcover_hybrid
+from .chain import RPCError
 from .channel import DUST_LIMIT, dummy_sig_stack, set_witness, sighash, sighash_secp, vsize_with
 from .fw import (
+    KEY_TYPE_HYBRID,
+    KEY_TYPE_HYBRID_SECP256K1,
     LEAF_VERSION_ECC,
     LEAF_VERSION_PQC,
     LEAF_VERSION_TAPSCRIPT,
+    PAY_TO_ANCHOR,
     COutPoint,
     CScript,
     CTransaction,
     CTxIn,
+    CTxInWitness,
     CTxOut,
     OP_CHECKSHRINCS,
     OP_CHECKSIG,
@@ -29,6 +35,7 @@ from .fw import (
 from .keys import HASHCOVER_CTX, P521Key, Secp256k1Key, ShrincsSigner
 
 SEQUENCE_RBF = 0xfffffffd
+TRUC_CHILD_MAX_VSIZE = 1000
 
 
 class PqWallet:
@@ -41,9 +48,10 @@ class PqWallet:
         self.shrincs = ShrincsSigner(os.path.join(keydir, state_name),
                                      hashlib.sha384(node_seed + seed_tag).digest())
         self.secp = None
-        if proposal == "hashcover-hybrid":
+        self.p521_pqc = None
+        if proposal in ("hashcover-hybrid", "hashcover-musig2"):
             self.p521 = None
-            self.secp = Secp256k1Key(hashlib.sha256(node_seed + b"pqln/wallet/secp256k1/hashcover-hybrid").digest())
+            self.secp = Secp256k1Key(hashlib.sha256(node_seed + f"pqln/wallet/secp256k1/{proposal}".encode()).digest())
             self.tree = scripts_hashcover_hybrid.tree([
                 ("pqc", CScript([self.secp.pubkey, OP_CHECKSIGVERIFY, self.shrincs.pubkey, OP_CHECKSHRINCS]), LEAF_VERSION_TAPSCRIPT),
             ])
@@ -51,6 +59,23 @@ class PqWallet:
             self.p521 = None
             self.tree = scripts_hashcover.tree([
                 ("pqc", CScript([self.shrincs.pubkey, OP_CHECKSHRINCS]), LEAF_VERSION_TAPSCRIPT),
+            ])
+        elif proposal == "delving-0x03":
+            self.p521 = P521Key(hashlib.sha256(node_seed + b"pqln/wallet/p521/delving-0x03").digest())
+            self.p521_pqc = P521Key(hashlib.sha256(node_seed + b"pqln/wallet/p521_pqc/delving-0x03").digest())
+            pk = bytes([KEY_TYPE_HYBRID]) + self.shrincs.pubkey + self.p521_pqc.pubkey
+            self.tree = scripts.tree([
+                ("pqc", CScript([pk, OP_CHECKSIG]), LEAF_VERSION_PQC),
+                ("ecc", CScript([self.p521.pubkey, OP_CHECKSIG]), LEAF_VERSION_ECC),
+            ])
+        elif proposal == "delving-0x07":
+            self.p521 = P521Key(hashlib.sha256(node_seed + b"pqln/wallet/p521/delving-0x07").digest())
+            self.p521_pqc = P521Key(hashlib.sha256(node_seed + b"pqln/wallet/p521_pqc/delving-0x07").digest())
+            self.secp = Secp256k1Key(hashlib.sha256(node_seed + b"pqln/wallet/secp256k1/delving-0x07").digest())
+            pk = bytes([KEY_TYPE_HYBRID_SECP256K1]) + self.shrincs.pubkey + self.p521_pqc.pubkey + self.secp.pubkey
+            self.tree = scripts.tree([
+                ("pqc", CScript([pk, OP_CHECKSIG]), LEAF_VERSION_PQC),
+                ("ecc", CScript([self.p521.pubkey, OP_CHECKSIG]), LEAF_VERSION_ECC),
             ])
         else:
             self.p521 = P521Key(hashlib.sha256(node_seed + b"pqln/wallet/p521").digest())
@@ -65,11 +90,35 @@ class PqWallet:
         return self.rpc.decodescript(self.spk.hex())["address"]
 
     def utxos(self):
-        res = self.rpc.scantxoutset("start", [f"raw({self.spk.hex()})"])
-        return [u for u in res["unspents"] if (u["txid"], u["vout"]) not in self.reserved]
+        for _ in range(30):
+            try:
+                res = self.rpc.scantxoutset("start", [f"raw({self.spk.hex()})"])
+                return [u for u in res["unspents"] if (u["txid"], u["vout"]) not in self.reserved]
+            except RPCError as e:
+                if "Scan already in progress" in str(e):
+                    time.sleep(0.5)
+                    continue
+                raise
+        raise RuntimeError("scantxoutset timed out waiting for another scan")
 
     def balance(self):
         return sum(round(u["amount"] * 1e8) for u in self.utxos())
+
+    def _sign_input(self, tx, spent, i, leaf):
+        m = sighash(tx, spent, i, leaf, proposal=self.proposal)
+        if self.proposal in ("hashcover-hybrid", "hashcover-musig2"):
+            ms = sighash_secp(tx, spent, i, leaf)
+            return [self.shrincs.sign(m, ctx=HASHCOVER_CTX), self.secp.sign(ms)]
+        if self.proposal == "hashcover":
+            return [self.shrincs.sign(m, ctx=HASHCOVER_CTX)]
+        if self.proposal == "delving-0x03":
+            p521_sig = self.p521_pqc.sign(m)
+            return [p521_sig + self.shrincs.sign(m + p521_sig) + bytes([SIGHASH_ALL])]
+        if self.proposal == "delving-0x07":
+            secp_sig = self.secp.sign(m)
+            p521_sig = self.p521_pqc.sign(m + secp_sig)
+            return [secp_sig + p521_sig + self.shrincs.sign(m + secp_sig + p521_sig) + bytes([SIGHASH_ALL])]
+        return [self.shrincs.sign(m) + bytes([SIGHASH_ALL])]
 
     def fund(self, outputs, feerate):
         """An unsigned transaction paying `outputs` (CTxOut) from this wallet, with
@@ -85,7 +134,7 @@ class PqWallet:
             chosen.append(u)
             tx.vin = [CTxIn(COutPoint(int(c["txid"], 16), c["vout"]), nSequence=SEQUENCE_RBF) for c in chosen]
             have = sum(round(c["amount"] * 1e8) for c in chosen)
-            fee = feerate * vsize_with(tx, [(dummy_sig_stack(leaf, 1, hybrid=self.proposal == "hashcover-hybrid"), leaf)] * len(chosen))
+            fee = feerate * vsize_with(tx, [(dummy_sig_stack(leaf, 1, proposal=self.proposal), leaf)] * len(chosen))
             if have >= need + fee:
                 break
         else:
@@ -102,13 +151,43 @@ class PqWallet:
     def sign(self, tx, spent):
         leaf = self.tree.leaves["pqc"]
         for i in range(len(tx.vin)):
-            m = sighash(tx, spent, i, leaf)
-            if self.proposal == "hashcover-hybrid":
-                ms = sighash_secp(tx, spent, i, leaf)
-                stack = [self.shrincs.sign(m, ctx=HASHCOVER_CTX), self.secp.sign(ms)]
-            elif self.proposal == "hashcover":
-                stack = [self.shrincs.sign(m, ctx=HASHCOVER_CTX)]
-            else:
-                stack = [self.shrincs.sign(m) + bytes([SIGHASH_ALL])]
-            set_witness(tx, i, stack, leaf)
+            set_witness(tx, i, self._sign_input(tx, spent, i, leaf), leaf)
         return tx
+
+    def build_cpfp_truc(self, parent_tx, anchor_vout, feerate):
+        """Build and sign a v3 TRUC CPFP child spending the parent's 0-sat P2A anchor
+        plus one confirmed P2MR UTXO from this wallet, paying fees for parent + child."""
+        leaf = self.tree.leaves["pqc"]
+        parent_vb = parent_tx.get_vsize()
+        coins = sorted(self.utxos(), key=lambda u: -u["amount"])
+        if not coins:
+            raise ValueError("P2MR wallet has no confirmed UTXOs to CPFP the TRUC commitment")
+        coin = coins[0]
+        have = round(coin["amount"] * 1e8)
+
+        child = CTransaction()
+        child.version = 3
+        child.vin = [
+            CTxIn(COutPoint(parent_tx.txid_int, anchor_vout), nSequence=SEQUENCE_RBF),
+            CTxIn(COutPoint(int(coin["txid"], 16), coin["vout"]), nSequence=SEQUENCE_RBF),
+        ]
+        child.vout = [CTxOut(0, self.spk)]
+
+        # Measure exact child vsize with empty P2A witness on vin[0] and dummy sig on vin[1].
+        probe = CTransaction(child)
+        probe.wit.vtxinwit = [CTxInWitness(), CTxInWitness()]
+        set_witness(probe, 1, dummy_sig_stack(leaf, 1, proposal=self.proposal), leaf)
+        child_vb = probe.get_vsize()
+        assert child_vb <= TRUC_CHILD_MAX_VSIZE, f"TRUC child {child_vb} vB exceeds {TRUC_CHILD_MAX_VSIZE} vB limit"
+
+        fee = feerate * (parent_vb + child_vb)
+        change = have - fee
+        if change < DUST_LIMIT:
+            raise ValueError(f"P2MR UTXO of {have} sat cannot pay TRUC package fee of {fee} sat")
+        child.vout[0].nValue = change
+
+        spent = [CTxOut(0, PAY_TO_ANCHOR), CTxOut(have, self.spk)]
+        child.wit.vtxinwit = [CTxInWitness(), CTxInWitness()]
+        set_witness(child, 1, self._sign_input(child, spent, 1, leaf), leaf)
+        self.reserved.add((coin["txid"], coin["vout"]))
+        return child
