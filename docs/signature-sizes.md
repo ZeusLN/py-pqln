@@ -163,7 +163,7 @@ that trade-off by paying fees in a child transaction sized to the actual broadca
 | Rule | Dual-Leaf `0xc2` (PQC) | Dual-Leaf `0xc4` (ECC) | Hashcover `0xc0` (Tapscript / P2MR) |
 |---|---|---|---|
 | Consensus stack item limit | 6,000 B (copy allowed) | 520 B | 520 B normally; **no 520 B cap on initial witness items** if script contains `OP_CHECKSHRINCS*`, but items > 520 B may never be copied, produced, or left on stack |
-| Standardness / relay stack item limit | 6,000 B | 197 B (largest `0xc4` sig + hash type) | **5,778 B on SHRINCSnet** when script contains `OP_CHECKSHRINCS*`; 80 B in other `0xc0` scripts (and 80 B in the upstream Hashcover BIP) |
+| Standardness / relay stack item limit | 6,000 B | 197 B (largest `0xc4` sig + hash type) | **5,778 B** (`MAX_STANDARD_CHECKSHRINCS_STACK_ITEM_SIZE` on SHRINCSnet and in `bitcoin-hashcover/bitcoin#2`) when script contains `OP_CHECKSHRINCS*`; 80 B in other `0xc0` scripts |
 | Validation weight per check | 50 (all key types) | 50 | **75** (stateful SHRINCS), **750** (stateless SHRINCS), **50** (secp256k1 `OP_CHECKSIG*`); budget = `50 + serialized_witness_bytes` |
 
 Validation weight sanity check for Hashcover `0xc0` 2-of-2 spends:

@@ -31,7 +31,7 @@ All transaction sizes below are measured by constructing real Bitcoin `CTransact
 | Validation weight / sig | 50 (same as BIP 342) | 75 (stateful) / 750 (stateless); 50 (secp256k1) | 75 (stateful) / 750 (stateless); 50 (secp256k1) |
 | Hybrid construction | Chained typed keys (`0x03`, `0x07` in `0xc2`; 98 B in `0xc4`) | Script composition (`<secp> CHECKSIGVERIFY <shrincs> CHECKSHRINCS`) | Script composition |
 | Tripwire | Yes: disables `0xc4` once P-521 breaks | No | No |
-| Relay policy (SHRINCSnet) | Standard up to 6,000 B in `0xc2` | Standard up to 5,778 B with `OP_CHECKSHRINCS*` (BIP itself keeps 80 B) | Same as Hashcover P2MR |
+| Relay policy | Standard up to 6,000 B in `0xc2` | Standard up to 5,778 B with `OP_CHECKSHRINCS*` (SHRINCSnet and `bitcoin-hashcover/bitcoin#2`; 80 B in other `0xc0` scripts) | Same as Hashcover P2MR |
 
 ## 2. Channel Transaction Sizes Across Proposals and Curves
 
