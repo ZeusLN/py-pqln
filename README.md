@@ -56,6 +56,9 @@ python3 tests/e2e_hashcover_hybrid_regtest.py --pq-wallet
 # Advanced suite: MuSig2+SHRINCS, Dual-Leaf 0x03/0x07, TRUC v3 + P2A stateless fallback, HTLC-timeout
 python3 tests/e2e_advanced_regtest.py
 
+# Splice-in and splice-out across all 6 proposals + Dual-Leaf 0xc4 ECC + Hashcover TRUC v3
+python3 tests/e2e_splice_regtest.py
+
 # Reproduce exact vsize comparison tables across proposals and curves
 python3 tools/compare_proposals.py
 ```
@@ -73,6 +76,7 @@ python3 -m pqln.cli --control 39736 connect 127.0.0.1 39745
 python3 -m pqln.cli --control 39736 open <peer node_id> 10000000
 python3 -m pqln.cli --control 39746 invoice 100000000        # msat
 python3 -m pqln.cli --control 39736 pay <invoice> [channel_id]
+python3 -m pqln.cli --control 39736 splice <channel_id> 500000 pqc    # splice-in (+sat) or splice-out (-sat)
 python3 -m pqln.cli --control 39736 close <channel_id> pqc   # or forceclose
 ```
 
@@ -85,7 +89,8 @@ anchors.
 | Transaction | Dual-Leaf `0x01` | Dual-Leaf `0x03` | Dual-Leaf `0x07` | Hashcover `0xc0` | HC + secp256k1 | HC + MuSig2 |
 |---|---:|---:|---:|---:|---:|---:|
 | Funding (1 P2MR in, 2 out) | 326 vB | 375 vB | 399 vB | 317 vB | 342 vB | 342 vB |
-| Commitment / coop close | 504 vB | 604 vB | 652 vB | 495 vB | 545 vB | 520 vB |
+| Splice-in (2 P2MR in, 2 out) | 733 vB | 882 vB | 955 vB | 716 vB | 790 vB | 765 vB |
+| Commitment / coop / splice-out | 504 vB | 604 vB | 652 vB | 495 vB | 545 vB | 520 vB |
 | HTLC-success | 479 vB | 579 vB | 627 vB | 478 vB | 528 vB | 503 vB |
 | HTLC-timeout | - | - | - | 468 vB | - | 493 vB |
 | `to_local` CSV sweep | 283 vB | 333 vB | 357 vB | 283 vB | 308 vB | 308 vB |
@@ -107,6 +112,7 @@ Full transaction logs, heights, sizes, and explorer links live in [results/](res
 | 2026-12-12 | Hashcover MuSig2 (`0xc0` + BIP 327) | Coop close (`520 vB`), penalty (`569 vB`), live **HTLC-success** (`503 vB`) + **HTLC-timeout** (`493 vB`) | [results/2026-12-12-hashcover-musig2.md](results/2026-12-12-hashcover-musig2.md) |
 | 2026-12-12 | Dual-Leaf Chained Hybrids (`0x03` & `0x07`) | Live `0x03` (`604 vB` coop, `628 vB` penalty) and `0x07` (`652 vB` coop, `676 vB` penalty) | [results/2026-12-12-dual-leaf-hybrids.md](results/2026-12-12-dual-leaf-hybrids.md) |
 | 2026-12-12 | TRUC v3 + P2A + Stateless 5,777 B SHRINCS | Zero-fee v3 stateless commitment (`1,788 vB`) + v3 P2A CPFP (`315 vB`), plus TRUC HTLC-success (`478 vB`) & HTLC-timeout (`468 vB`) | [results/2026-12-12-truc-p2a-stateless.md](results/2026-12-12-truc-p2a-stateless.md) |
+| 2026-12-14 | Channel Splicing (All Proposals + ECC + TRUC) | Live splice-in (`716`-`955 vB`) & splice-out (`495`-`652 vB`, `248 vB` `0xc4` ECC) with funding key rotation across all 6 proposals + post-splice stateless TRUC v3 close | [results/2026-12-14-splicing.md](results/2026-12-14-splicing.md) |
 
 ## Documentation
 

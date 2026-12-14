@@ -97,6 +97,28 @@ update uses one funding signature per side, plus one HTLC signature per HTLC.
 Lightning already needs the property SHRINCS asks for: a signer must persist channel state
 monotonically and never sign two versions of one state. The counter fits that persistence.
 
+## Splicing and Funding Key Rotation
+
+`py-pqln` supports single-initiator **splice-in** (`splice <cid> +<sat> [leaf]`) and **splice-out**
+(`splice <cid> -<sat> [leaf]`) on quiescent `NORMAL` channels (zero in-flight HTLCs):
+
+1. **Key rotation (`splice_propose` / `splice_keys`):** Each splice advances `funding_gen`
+   (`0 -> 1 -> 2 -> ...`), deriving a fresh generation of funding keys (`SHRINCS`, plus paired
+   `P-521` / `secp256k1` keys for hybrids) in [pqln/keys.py](../pqln/keys.py). Because the new
+   2-of-2 funding output uses fresh SHRINCS keys, each splice resets the channel's stateful
+   `funding` signing counter to `1` without closing the channel.
+2. **Zero-trust commitment ordering (`splice_init` / `splice_ack` / `splice_commit` / `splice_sig`):**
+   Both peers sign and verify the new commitment transactions (`L+1`, `R+1`) spending the
+   candidate splice funding output *before* signing input 0 (the old funding output) of the splice
+   transaction. For `hashcover-musig2`, separate MuSig2 nonces are exchanged for the new
+   commitments (generation `g+1`) and for the splice transaction's funding input (generation `g`).
+3. **Locking (`splice_locked`):** While unconfirmed, the watcher ignores the pending splice txid
+   as a close while still watching for unexpected spends of the old funding output. Once confirmed
+   to `min_depth`, both peers exchange `splice_locked` (with the next revocation hash), atomically
+   switch to the new funding outpoint and generation keys, and return to `NORMAL`.
+   Confirmed splices also compose cleanly with `--truc` v3 commitments (zero-conf v3 commitments
+   spending an unconfirmed splice tx are intentionally avoided due to BIP 431's 2-tx cluster limit).
+
 ## Fees and TRUC (v3) Commitments
 
 In default (v2) mode, commitment and HTLC transaction fees are fixed when they are signed, sized

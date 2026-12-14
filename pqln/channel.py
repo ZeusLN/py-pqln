@@ -518,7 +518,19 @@ class Channel:
         set_witness(tx, 0, stack, htx["leaf"])
         return tx
 
-    # ---- cooperative close ----
+    def with_funding(self, txid, vout, funding_sat, local_funding_keys=None, remote_funding_keys=None, keys=None):
+        """Return a Channel view bound to a candidate funding outpoint and/or rotated funding keys."""
+        nd = dict(self.d)
+        nd["funding_txid"] = txid
+        nd["funding_vout"] = vout
+        nd["funding_sat"] = funding_sat
+        if local_funding_keys is not None:
+            nd["local_keys"] = {**self.d["local_keys"], **local_funding_keys}
+        if remote_funding_keys is not None:
+            nd["remote_keys"] = {**self.d["remote_keys"], **remote_funding_keys}
+        return Channel(nd, keys or self.keys)
+
+    # ---- cooperative close & splicing ----
     def closing_tx(self, fee):
         snap = self.d["snap"]
         assert not snap["htlcs"]
@@ -541,44 +553,85 @@ class Channel:
         prop = self.proposal if leaf_name == "pqc" else "dual-leaf"
         return self.d["feerate"] * vsize_with(tx, [(dummy_sig_stack(leaf, 2, proposal=prop), leaf)])
 
-    def closing_sign(self, tx, leaf_name, *, musig2_secnonce=None, musig2_aggnonce=None):
+    def funding_spend_sign(self, tx, spent, leaf_name="pqc", *, musig2_secnonce=None, musig2_aggnonce=None):
+        """Sign vin[0] (the 2-of-2 funding input) of a closing or splice transaction."""
         leaf = self.funding_info().leaves[leaf_name]
-        m = sighash(tx, [self.funding_txout()], 0, leaf, proposal=self.proposal)
+        m = sighash(tx, spent, 0, leaf, proposal=self.proposal)
         if leaf_name == "pqc":
             if self.is_musig2:
-                ms = sighash_secp(tx, [self.funding_txout()], 0, leaf)
+                ms = sighash_secp(tx, spent, 0, leaf)
                 _, ctx = self.musig2_ctx("funding")
                 psig = musig2.sign(musig2_secnonce, self.keys.secp["funding"].seckey, musig2_aggnonce, ctx, ms)
                 sh_sig = self.keys.shrincs["funding"].sign(m, ctx=HASHCOVER_CTX)
                 return psig + sh_sig
-            ms = sighash_secp(tx, [self.funding_txout()], 0, leaf) if self.is_hc_secp else None
+            ms = sighash_secp(tx, spent, 0, leaf) if self.is_hc_secp else None
             return self.sign_pqc("funding", m, ms)
         return self.keys.p521["funding_ecc"].sign(m) + bytes([SIGHASH_ALL])
 
-    def closing_verify(self, tx, leaf_name, sig, *, peer_pubnonce=None, musig2_aggnonce=None):
+    def funding_spend_verify(self, tx, spent, leaf_name, sig, *, peer_pubnonce=None, musig2_aggnonce=None):
+        """Verify peer's signature for vin[0] of a closing or splice transaction."""
         leaf = self.funding_info().leaves[leaf_name]
-        m = sighash(tx, [self.funding_txout()], 0, leaf, proposal=self.proposal)
+        m = sighash(tx, spent, 0, leaf, proposal=self.proposal)
         if leaf_name == "pqc":
             if self.is_musig2:
-                ms = sighash_secp(tx, [self.funding_txout()], 0, leaf)
+                ms = sighash_secp(tx, spent, 0, leaf)
                 _, ctx = self.musig2_ctx("funding")
                 psig, sh_sig = sig[:MUSIG2_PSIG_SIZE], sig[MUSIG2_PSIG_SIZE:]
                 return (musig2.partial_sig_verify(psig, peer_pubnonce, self.pub("remote", "funding_secp"),
                                                   musig2_aggnonce, ctx, ms)
                         and verify_hashcover(self.pub("remote", "funding"), m, sh_sig))
-            ms = sighash_secp(tx, [self.funding_txout()], 0, leaf) if self.is_hc_secp else None
+            ms = sighash_secp(tx, spent, 0, leaf) if self.is_hc_secp else None
             return self.verify_remote_pqc("funding", m, sig, ms)
         return verify_ecc(self.pub("remote", "funding_ecc"), m, sig)
 
-    def closing_witness_musig2(self, tx, local_sig, remote_sig, musig2_aggnonce):
+    def funding_spend_witness_musig2(self, tx, spent, local_sig, remote_sig, musig2_aggnonce):
         leaf = self.funding_info().leaves["pqc"]
-        ms = sighash_secp(tx, [self.funding_txout()], 0, leaf)
+        ms = sighash_secp(tx, spent, 0, leaf)
         _, ctx = self.musig2_ctx("funding")
         agg_sig = musig2.partial_sig_agg([local_sig[:MUSIG2_PSIG_SIZE], remote_sig[:MUSIG2_PSIG_SIZE]],
                                          musig2_aggnonce, ctx, ms)
         our_sh, peer_sh = local_sig[MUSIG2_PSIG_SIZE:], remote_sig[MUSIG2_PSIG_SIZE:]
         sh1, sh2 = (our_sh, peer_sh) if self.local_first() else (peer_sh, our_sh)
         return [sh2, sh1, agg_sig]
+
+    def closing_sign(self, tx, leaf_name, *, musig2_secnonce=None, musig2_aggnonce=None):
+        return self.funding_spend_sign(tx, [self.funding_txout()], leaf_name,
+                                       musig2_secnonce=musig2_secnonce, musig2_aggnonce=musig2_aggnonce)
+
+    def closing_verify(self, tx, leaf_name, sig, *, peer_pubnonce=None, musig2_aggnonce=None):
+        return self.funding_spend_verify(tx, [self.funding_txout()], leaf_name, sig,
+                                         peer_pubnonce=peer_pubnonce, musig2_aggnonce=musig2_aggnonce)
+
+    def closing_witness_musig2(self, tx, local_sig, remote_sig, musig2_aggnonce):
+        return self.funding_spend_witness_musig2(tx, [self.funding_txout()], local_sig, remote_sig, musig2_aggnonce)
+
+    def splice_out_tx(self, out_sat, dest_spk, new_funding_spk, leaf_name="pqc"):
+        """Build an unsigned 1-in, 2-out splice-out transaction spending the current
+        funding output to vout[0]=new_funding_spk and vout[1]=dest_spk (out_sat)."""
+        if out_sat < self.d["dust_limit"]:
+            raise ValueError(f"splice-out amount {out_sat} sat below dust limit")
+        leaf = self.funding_info().leaves[leaf_name]
+        prop = self.proposal if leaf_name == "pqc" else "dual-leaf"
+        tx = CTransaction()
+        tx.version = 2
+        tx.vin = [CTxIn(self.funding_outpoint(), nSequence=SEQUENCE_RBF)]
+        tx.vout = [CTxOut(0, new_funding_spk), CTxOut(out_sat, dest_spk)]
+        fee = self.d["feerate"] * vsize_with(tx, [(dummy_sig_stack(leaf, 2, proposal=prop), leaf)])
+        new_funding_sat = self.d["funding_sat"] - out_sat - fee
+        if new_funding_sat < 20_000:
+            raise ValueError(f"remaining funding {new_funding_sat} sat too small after splice-out")
+        tx.vout[0].nValue = new_funding_sat
+        return tx, 0, new_funding_sat, fee
+
+    def splice_expected_fee(self, tx, leaf_name="pqc", wallet_leaf=None):
+        """Minimum expected fee for a splice tx with vin[0]=funding and vin[1:]=P2MR wallet inputs."""
+        fleaf = self.funding_info().leaves[leaf_name]
+        fprop = self.proposal if leaf_name == "pqc" else "dual-leaf"
+        wits = [(dummy_sig_stack(fleaf, 2, proposal=fprop), fleaf)]
+        for _ in range(1, len(tx.vin)):
+            assert wallet_leaf is not None
+            wits.append((dummy_sig_stack(wallet_leaf, 1, proposal=self.proposal), wallet_leaf))
+        return self.d["feerate"] * vsize_with(tx, wits)
 
 
 def build_sweep(inputs, dest_spk, feerate):

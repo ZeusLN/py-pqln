@@ -149,11 +149,51 @@ class PqWallet:
         self.reserved.update((c["txid"], c["vout"]) for c in chosen)
         return tx, spent
 
-    def sign(self, tx, spent):
+    def sign_inputs(self, tx, spent, indices):
         leaf = self.tree.leaves["pqc"]
-        for i in range(len(tx.vin)):
+        for i in indices:
             set_witness(tx, i, self._sign_input(tx, spent, i, leaf), leaf)
         return tx
+
+    def sign(self, tx, spent):
+        return self.sign_inputs(tx, spent, range(len(tx.vin)))
+
+    def select_for_splice(self, funding_in, funding_leaf, new_funding_out, delta_sat, feerate, funding_proposal=None):
+        """Build an unsigned splice-in transaction spending funding_in (vin[0]) plus
+        confirmed P2MR wallet UTXOs (vin[1:]) covering delta_sat + full splice fee.
+        Outputs: vout[0] = new_funding_out, optional vout[1] = change to self.spk."""
+        wleaf = self.tree.leaves["pqc"]
+        fprop = funding_proposal or self.proposal
+        coins = sorted(self.utxos(), key=lambda u: -u["amount"])
+        tx = CTransaction()
+        tx.version = 2
+        tx.vout = [new_funding_out, CTxOut(0, self.spk)]
+        chosen = []
+        for u in coins:
+            chosen.append(u)
+            tx.vin = [funding_in] + [
+                CTxIn(COutPoint(int(c["txid"], 16), c["vout"]), nSequence=SEQUENCE_RBF) for c in chosen
+            ]
+            have = sum(round(c["amount"] * 1e8) for c in chosen)
+            wits = [(dummy_sig_stack(funding_leaf, 2, proposal=fprop), funding_leaf)] + [
+                (dummy_sig_stack(wleaf, 1, proposal=self.proposal), wleaf) for _ in chosen
+            ]
+            fee = feerate * vsize_with(tx, wits)
+            if have >= delta_sat + fee:
+                break
+        else:
+            raise ValueError(
+                f"P2MR wallet has {sum(round(c['amount'] * 1e8) for c in coins)} sat, needs {delta_sat} plus splice fee"
+            )
+        change = have - delta_sat - fee
+        if change < DUST_LIMIT:
+            tx.vout.pop()
+            fee = have - delta_sat
+        else:
+            tx.vout[1].nValue = change
+        wallet_spent = [CTxOut(round(c["amount"] * 1e8), self.spk) for c in chosen]
+        self.reserved.update((c["txid"], c["vout"]) for c in chosen)
+        return tx, wallet_spent, fee
 
     def build_cpfp_truc(self, parent_tx, anchor_vout, feerate):
         """Build and sign a v3 TRUC CPFP child spending the parent's 0-sat P2A anchor

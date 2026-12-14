@@ -37,20 +37,20 @@ All transaction sizes below are measured by constructing real Bitcoin `CTransact
 
 All SHRINCS rows below use balanced depth-8 trees (256 stateful signatures of 660 bytes each, `py-pqln` default). Output scripts match each proposal (two outputs for commitments and cooperative closes, one output for HTLC-success and sweeps, two inputs for penalty transactions). `Max HTLCs` is the maximum number of HTLC signatures fitting inside a 65,535-byte BOLT `commitment_signed` message (36-byte header + 1 funding signature + N HTLC signatures; parenthesized value is per direction).
 
-| Proposal / Output | Curve / Scheme | Key / party | Sig / party | Commit | Coop close | HTLC-succ | `to_local` | `to_remote` | Penalty (2 in) | Max HTLCs (per dir) |
-|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| BOLT 3 P2WSH (v0) | secp256k1 ECDSA (baseline) | 33 B | 72 B | 181 vB | 169 vB | 177 vB | 121 vB | 110 vB | 189 vB | 908 (454) |
-| Simple Taproot (v1) | secp256k1 Schnorr + MuSig2 (baseline) | 32 B | 64 B | 154 vB | 154 vB | 155 vB | 129 vB | 111 vB | 169 vB | 1,022 (511) |
-| Dual-Leaf P2MR (`0xc4` ECC) | P-521 alone (coop / fallback only) | 66 B | 132 B | - | 247 vB | - | - | 154 vB | - | - |
-| Dual-Leaf P2MR (`0xc4` ECC) | P-521 + secp256k1 (coop / fallback only) | 98 B | 196 B | - | 296 vB | - | - | 178 vB | - | - |
-| Dual-Leaf P2MR (`0xc2`) | SHRINCS alone (`0x01`) | 49 B | 661 B | 504 vB | 504 vB | 479 vB | 283 vB | 283 vB | 528 vB | 98 (49) |
-| Dual-Leaf P2MR (`0xc2`) | SHRINCS + P-521 (`0x03`) | 115 B | 793 B | 604 vB | 604 vB | 579 vB | 333 vB | 332 vB | 628 vB | 81 (40) |
-| Dual-Leaf P2MR (`0xc2`) | SHRINCS + P-521 + secp256k1 (`0x07`) | 147 B | 857 B | 652 vB | 652 vB | 627 vB | 357 vB | 356 vB | 676 vB | 75 (37) |
-| Hashcover P2MR (`0xc0`) | SHRINCS alone (single-leaf) | 48 B | 660 B | 495 vB | 495 vB | 478 vB | 283 vB | 274 vB | 519 vB | 98 (49) |
-| Hashcover P2MR (`0xc0`) | SHRINCS + secp256k1 (script hybrid) | 80 B | 724 B | 545 vB | 545 vB | 528 vB | 308 vB | 299 vB | 569 vB | 89 (44) |
-| Hashcover P2MR (`0xc0`) | SHRINCS + secp256k1 MuSig2 (2-of-2) | 80 B | 692 B* | 520 vB | 520 vB | 503 vB | 308 vB | 299 vB | 569 vB | 93 (46) |
-| Hashcover Taproot (`v1` NUMS) | SHRINCS alone | 48 B | 660 B | 503 vB | 503 vB | 486 vB | 291 vB | 282 vB | 535 vB | 98 (49) |
-| Hashcover Taproot (`v1` NUMS) | SHRINCS + secp256k1 (script hybrid) | 80 B | 724 B | 553 vB | 553 vB | 536 vB | 316 vB | 307 vB | 585 vB | 89 (44) |
+| Proposal / Output | Curve / Scheme | Key / party | Sig / party | Commit | Coop / Splice-out | Splice-in (2 in) | HTLC-succ | `to_local` | `to_remote` | Penalty (2 in) | Max HTLCs (per dir) |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| BOLT 3 P2WSH (v0) | secp256k1 ECDSA (baseline) | 33 B | 72 B | 181 vB | 169 / 181 vB | 249 vB | 177 vB | 121 vB | 110 vB | 189 vB | 908 (454) |
+| Simple Taproot (v1) | secp256k1 Schnorr + MuSig2 (baseline) | 32 B | 64 B | 154 vB | 154 vB | 212 vB | 155 vB | 129 vB | 111 vB | 169 vB | 1,022 (511) |
+| Dual-Leaf P2MR (`0xc4` ECC) | P-521 alone (coop / fallback only) | 66 B | 132 B | - | 247 vB | 348 vB | - | - | 154 vB | - | - |
+| Dual-Leaf P2MR (`0xc4` ECC) | P-521 + secp256k1 (coop / fallback only) | 98 B | 196 B | - | 296 vB | 420 vB | - | - | 178 vB | - | - |
+| Dual-Leaf P2MR (`0xc2`) | SHRINCS alone (`0x01`) | 49 B | 661 B | 504 vB | 504 vB | 733 vB | 479 vB | 283 vB | 283 vB | 528 vB | 98 (49) |
+| Dual-Leaf P2MR (`0xc2`) | SHRINCS + P-521 (`0x03`) | 115 B | 793 B | 604 vB | 604 vB | 882 vB | 579 vB | 333 vB | 332 vB | 628 vB | 81 (40) |
+| Dual-Leaf P2MR (`0xc2`) | SHRINCS + P-521 + secp256k1 (`0x07`) | 147 B | 857 B | 652 vB | 652 vB | 955 vB | 627 vB | 357 vB | 356 vB | 676 vB | 75 (37) |
+| Hashcover P2MR (`0xc0`) | SHRINCS alone (single-leaf) | 48 B | 660 B | 495 vB | 495 vB | 716 vB | 478 vB | 283 vB | 274 vB | 519 vB | 98 (49) |
+| Hashcover P2MR (`0xc0`) | SHRINCS + secp256k1 (script hybrid) | 80 B | 724 B | 545 vB | 545 vB | 790 vB | 528 vB | 308 vB | 299 vB | 569 vB | 89 (44) |
+| Hashcover P2MR (`0xc0`) | SHRINCS + secp256k1 MuSig2 (2-of-2) | 80 B | 692 B* | 520 vB | 520 vB | 765 vB | 503 vB | 308 vB | 299 vB | 569 vB | 93 (46) |
+| Hashcover Taproot (`v1` NUMS) | SHRINCS alone | 48 B | 660 B | 503 vB | 503 vB | 732 vB | 486 vB | 291 vB | 282 vB | 535 vB | 98 (49) |
+| Hashcover Taproot (`v1` NUMS) | SHRINCS + secp256k1 (script hybrid) | 80 B | 724 B | 553 vB | 553 vB | 806 vB | 536 vB | 316 vB | 307 vB | 585 vB | 89 (44) |
 
 \* For MuSig2 + SHRINCS on 2-of-2 spends (`commit`, `coop close`, `HTLC-succ`), each party transmits a 660-byte SHRINCS signature plus a 32-byte MuSig2 partial signature (692 B/party on the wire, plus nonce exchange) and puts one aggregated 64-byte Schnorr signature on chain instead of two. Single-signer spends (`to_local`, `to_remote`, `penalty`) still carry one 64-byte Schnorr signature plus one 660-byte SHRINCS signature per input.
 

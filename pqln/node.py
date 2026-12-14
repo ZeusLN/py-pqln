@@ -101,7 +101,8 @@ class ChannelRuntime:
 
     async def load_keys(self):
         if self.keys is None:
-            self.keys = await asyncio.to_thread(ChannelKeys, self.node.seed, os.path.join(self.node.datadir, "keys"), self.d["chan_index"])
+            base = await asyncio.to_thread(ChannelKeys, self.node.seed, os.path.join(self.node.datadir, "keys"), self.d["chan_index"])
+            self.keys = base.at_funding_gen(self.d.get("funding_gen", 0))
             self.ch = Channel(self.d, self.keys)
 
     def save(self):
@@ -172,6 +173,10 @@ class ChannelRuntime:
             await self.respond_round(msg)
         elif t == "shutdown":
             await self.respond_close(msg)
+        elif t == "splice_propose":
+            await self.respond_splice(msg)
+        elif t == "splice_locked":
+            await self.on_splice_locked(msg)
         elif t == "error":
             log.error("peer error on %s: %s", self.d["channel_id"][:8], msg.get("message"))
         else:
@@ -207,6 +212,30 @@ class ChannelRuntime:
         for role in ("funding_ecc", "payment_ecc"):
             if len(bytes.fromhex(keys[role])) != 66:
                 raise ProtocolError(f"bad P-521 {role} key")
+
+    def check_funding_keys(self, fkeys, proposal="dual-leaf"):
+        if proposal in ("hashcover", "hashcover-hybrid", "hashcover-musig2"):
+            secp_len = 33 if proposal == "hashcover-musig2" else 32
+            expected_names = {"funding"} if proposal == "hashcover" else {"funding", "funding_secp"}
+            if set(fkeys) != expected_names:
+                raise ProtocolError(f"bad funding key set for {proposal}: {sorted(fkeys)}")
+            if len(bytes.fromhex(fkeys["funding"])) != 48:
+                raise ProtocolError("bad Hashcover SHRINCS funding key")
+            if "funding_secp" in expected_names and len(bytes.fromhex(fkeys["funding_secp"])) != secp_len:
+                raise ProtocolError("bad Hashcover secp256k1 funding_secp key")
+            return
+        expected = {
+            "dual-leaf": (49, KEY_TYPE_SHRINCS),
+            "dual-leaf-0x03": (115, KEY_TYPE_HYBRID),
+            "dual-leaf-0x07": (147, KEY_TYPE_HYBRID_SECP256K1),
+        }[proposal]
+        if set(fkeys) != {"funding", "funding_ecc"}:
+            raise ProtocolError(f"bad funding key set for {proposal}: {sorted(fkeys)}")
+        k = bytes.fromhex(fkeys["funding"])
+        if len(k) != expected[0] or k[0] != expected[1]:
+            raise ProtocolError(f"bad {proposal} funding key")
+        if len(bytes.fromhex(fkeys["funding_ecc"])) != 66:
+            raise ProtocolError("bad P-521 funding_ecc key")
 
     def alloc_musig2_nonces(self, n, htlc_ids):
         """Generate and store fresh MuSig2 (secnonce, pubnonce) pairs for our local commitment n."""
@@ -589,6 +618,330 @@ class ChannelRuntime:
         self.save()
         return {"closing_txid": txid, "leaf": leaf, "vsize": tx.get_vsize()}
 
+    # ---------------------------------------------------------------- splicing
+    def _splice_new_snap(self, delta_sat, fee_sat, initiator):
+        snap = copy.deepcopy(self.d["snap"])
+        if delta_sat > 0:
+            new_funding_sat = self.d["funding_sat"] + delta_sat
+            snap["bal"][initiator] += delta_sat * 1000
+        else:
+            out_sat = -delta_sat
+            new_funding_sat = self.d["funding_sat"] - out_sat - fee_sat
+            snap["bal"][initiator] -= (out_sat + fee_sat) * 1000
+        if snap["bal"][initiator] < 0 or new_funding_sat < 20_000:
+            raise ProtocolError(f"insufficient balance for splice delta={delta_sat}, fee={fee_sat}")
+        assert snap["bal"]["opener"] + snap["bal"]["accepter"] == new_funding_sat * 1000
+        return snap, new_funding_sat
+
+    async def cmd_splice(self, delta_sat, leaf="pqc"):
+        d = self.d
+        delta_sat = int(delta_sat)
+        if delta_sat == 0:
+            raise ProtocolError("splice delta_sat must be non-zero")
+        if d["state"] != "NORMAL" or d["snap"]["htlcs"]:
+            raise ProtocolError("splice needs a NORMAL channel without HTLCs")
+        if leaf not in self.ch.funding_info().leaves:
+            raise ProtocolError(f"leaf {leaf!r} not available for proposal {self.ch.proposal}")
+        if delta_sat > 0 and not self.node.pq_funding:
+            raise ProtocolError("splice-in requires --pq-wallet")
+
+        old_gen = d.get("funding_gen", 0)
+        new_gen = old_gen + 1
+        new_keys = await asyncio.to_thread(self.keys.at_funding_gen, new_gen)
+        new_local_fkeys = new_keys.funding_public(self.ch.proposal)
+
+        # 1. Exchange fresh funding keys for generation new_gen.
+        await self.send({
+            "type": "splice_propose", "delta_sat": delta_sat, "leaf": leaf,
+            "new_funding_gen": new_gen, "new_funding_keys": new_local_fkeys,
+        })
+        sk = await self.recv("splice_keys")
+        if sk.get("new_funding_gen") != new_gen:
+            raise ProtocolError(f"splice funding_gen mismatch: {sk.get('new_funding_gen')} != {new_gen}")
+        new_remote_fkeys = sk["new_funding_keys"]
+        self.check_funding_keys(new_remote_fkeys, self.ch.proposal)
+
+        # Build the new funding scriptPubKey using rotated generation keys.
+        probe_ch = self.ch.with_funding("00" * 32, 0, d["funding_sat"], new_local_fkeys, new_remote_fkeys, keys=new_keys)
+        new_funding_spk = probe_ch.funding_info().scriptPubKey
+
+        # 2. Construct unsigned splice tx (splice-in or splice-out).
+        if delta_sat > 0:
+            new_funding_sat = d["funding_sat"] + delta_sat
+            fleaf = self.ch.funding_info().leaves[leaf]
+            fprop = self.ch.proposal if leaf == "pqc" else "dual-leaf"
+            funding_in = chanmod.CTxIn(self.ch.funding_outpoint(), nSequence=SEQUENCE_RBF)
+            tx, wallet_spent, fee_sat = await asyncio.to_thread(
+                self.node.pq_wallet.select_for_splice,
+                funding_in, fleaf, CTxOut(new_funding_sat, new_funding_spk), delta_sat, d["feerate"], fprop,
+            )
+            new_funding_vout = 0
+        else:
+            tx, new_funding_vout, new_funding_sat, fee_sat = self.ch.splice_out_tx(
+                -delta_sat, bytes.fromhex(self.wallet_spk()), new_funding_spk, leaf_name=leaf,
+            )
+            wallet_spent = []
+
+        new_snap, check_sat = self._splice_new_snap(delta_sat, fee_sat, self.me)
+        assert check_sat == new_funding_sat
+        splice_txid = tx.txid_hex
+        new_ch = self.ch.with_funding(splice_txid, new_funding_vout, new_funding_sat,
+                                      new_local_fkeys, new_remote_fkeys, keys=new_keys)
+        # Validate that opener can afford the commitment fee on the post-splice channel.
+        ln_new = d["local_n"] + 1
+        rn_new = d["remote_n"] + 1
+        new_ch.commitment("local", ln_new, new_snap, self.keys.revocation_hash(ln_new))
+        new_ch.commitment("remote", rn_new, new_snap, self.remote_rev_hash(rn_new))
+
+        init_msg = {
+            "type": "splice_init", "delta_sat": delta_sat, "leaf": leaf,
+            "fee_sat": fee_sat, "new_funding_vout": new_funding_vout, "new_funding_sat": new_funding_sat,
+            "tx_hex": tx.serialize().hex(),
+            "wallet_spent": [[o.nValue, bytes(o.scriptPubKey).hex()] for o in wallet_spent],
+        }
+        our_c_sn = our_c_pn = our_sp_sn = our_sp_pn = peer_sp_pn = sp_aggnonce = None
+        if self.ch.is_musig2:
+            our_c_sn, our_c_pn = new_ch.musig2_gen_nonce("funding", "local")
+            our_sp_sn, our_sp_pn = self.ch.musig2_gen_nonce("funding")
+            init_msg["musig2_commit_nonce"] = our_c_pn.hex()
+            init_msg["musig2_splice_nonce"] = our_sp_pn.hex()
+        await self.send(init_msg)
+
+        # 3. Receive responder's signature on our new commitment L+1 (spending F_new).
+        ack = await self.recv("splice_ack")
+        l_pubnonces = {"funding": our_c_pn.hex(), "htlcs": {}} if self.ch.is_musig2 else None
+        ltx = new_ch.verify_local_commitment(ln_new, new_snap, bytes.fromhex(ack["commit_sig"]), {},
+                                             local_pubnonces=l_pubnonces)
+        lc_new = {
+            "n": ln_new, "snap": copy.deepcopy(new_snap), "sig": ack["commit_sig"],
+            "htlc_sigs": {}, "txid": ltx.txid_hex,
+        }
+        if self.ch.is_musig2:
+            lc_new["musig2_secnonces"] = {"funding": our_c_sn.hex(), "htlcs": {}}
+            peer_sp_pn = bytes.fromhex(ack["musig2_splice_nonce"])
+            sp_aggnonce = musig2.nonce_agg([our_sp_pn, peer_sp_pn])
+
+        # 4. Sign responder's new commitment R+1 (spending F_new) and persist pending_splice.
+        r_peer_nonces = {"funding": ack["musig2_commit_nonce"], "htlcs": {}} if self.ch.is_musig2 else None
+        r_rev_hash = self.remote_rev_hash(rn_new)
+        rtx, rsig, _ = await asyncio.to_thread(
+            new_ch.sign_remote_commitment, rn_new, new_snap, r_rev_hash, r_peer_nonces,
+        )
+        d["pending_splice"] = {
+            "txid": splice_txid, "vout": new_funding_vout, "funding_sat": new_funding_sat,
+            "delta_sat": delta_sat, "fee_sat": fee_sat, "leaf": leaf,
+            "new_funding_gen": new_gen, "new_local_funding_keys": new_local_fkeys,
+            "new_remote_funding_keys": new_remote_fkeys, "snap": copy.deepcopy(new_snap),
+            "local_commit": lc_new,
+            "remote_commit": {"n": rn_new, "txid": rtx.txid_hex, "rev_hash": r_rev_hash.hex()},
+            "sent_locked": False, "got_locked": False,
+        }
+        d["state"] = "SPLICING"
+        self.save()
+        await self.send({"type": "splice_commit", "commit_sig": rsig.hex()})
+
+        # 5. Receive responder's signature on splice vin[0], verify, sign vin[0] + wallet inputs, broadcast.
+        ss = await self.recv("splice_sig")
+        spent_all = [self.ch.funding_txout()] + wallet_spent
+        peer_sp_sig = bytes.fromhex(ss["sig"])
+        if not self.ch.funding_spend_verify(tx, spent_all, leaf, peer_sp_sig,
+                                            peer_pubnonce=peer_sp_pn, musig2_aggnonce=sp_aggnonce):
+            raise ProtocolError("bad peer splice signature")
+        local_sp_sig = await asyncio.to_thread(
+            self.ch.funding_spend_sign, tx, spent_all, leaf,
+            musig2_secnonce=our_sp_sn, musig2_aggnonce=sp_aggnonce,
+        )
+        if self.ch.is_musig2 and leaf == "pqc":
+            wit0 = self.ch.funding_spend_witness_musig2(tx, spent_all, local_sp_sig, peer_sp_sig, sp_aggnonce)
+        else:
+            wit0 = self.ch.funding_witness(local_sp_sig, peer_sp_sig)
+        chanmod.set_witness(tx, 0, wit0, self.ch.funding_info().leaves[leaf])
+        if wallet_spent:
+            await asyncio.to_thread(self.node.pq_wallet.sign_inputs, tx, spent_all, range(1, len(tx.vin)))
+        assert tx.txid_hex == splice_txid
+        kind = "splice-in" if delta_sat > 0 else "splice-out"
+        self.broadcast(tx, f"{kind} (gen {old_gen}->{new_gen}, leaf={leaf})")
+        self.save()
+        return {
+            "splice_txid": splice_txid, "kind": kind, "delta_sat": delta_sat,
+            "new_funding_sat": new_funding_sat, "fee_sat": fee_sat,
+            "vsize": tx.get_vsize(), "leaf": leaf, "funding_gen": new_gen,
+        }
+
+    async def respond_splice(self, msg):
+        d = self.d
+        if d["state"] != "NORMAL" or d["snap"]["htlcs"]:
+            raise ProtocolError("splice needs a NORMAL channel without HTLCs")
+        delta_sat = int(msg["delta_sat"])
+        if delta_sat == 0:
+            raise ProtocolError("splice delta_sat must be non-zero")
+        leaf = msg.get("leaf", "pqc")
+        if leaf not in self.ch.funding_info().leaves:
+            raise ProtocolError(f"leaf {leaf!r} not available for proposal {self.ch.proposal}")
+        old_gen = d.get("funding_gen", 0)
+        new_gen = int(msg["new_funding_gen"])
+        if new_gen != old_gen + 1:
+            raise ProtocolError(f"unexpected new_funding_gen {new_gen}, expected {old_gen + 1}")
+        new_remote_fkeys = msg["new_funding_keys"]
+        self.check_funding_keys(new_remote_fkeys, self.ch.proposal)
+
+        new_keys = await asyncio.to_thread(self.keys.at_funding_gen, new_gen)
+        new_local_fkeys = new_keys.funding_public(self.ch.proposal)
+        await self.send({
+            "type": "splice_keys", "new_funding_gen": new_gen, "new_funding_keys": new_local_fkeys,
+        })
+
+        # 2. Receive and validate splice_init.
+        init = await self.recv("splice_init")
+        if int(init["delta_sat"]) != delta_sat or init.get("leaf", "pqc") != leaf:
+            raise ProtocolError("splice_init parameters do not match splice_propose")
+        fee_sat = int(init["fee_sat"])
+        new_funding_vout = int(init["new_funding_vout"])
+        new_funding_sat = int(init["new_funding_sat"])
+        tx = tx_from_hex(init["tx_hex"])
+        op = self.ch.funding_outpoint()
+        if tx.version != 2 or len(tx.vin) < 1 or (tx.vin[0].prevout.hash, tx.vin[0].prevout.n) != (op.hash, op.n):
+            raise ProtocolError("bad splice tx input 0")
+        wallet_spent = [CTxOut(int(v), bytes.fromhex(spk)) for v, spk in init["wallet_spent"]]
+        if len(wallet_spent) != len(tx.vin) - 1:
+            raise ProtocolError("wallet_spent length mismatch")
+
+        new_snap, expected_sat = self._splice_new_snap(delta_sat, fee_sat, self.them)
+        if new_funding_sat != expected_sat:
+            raise ProtocolError(f"new_funding_sat {new_funding_sat}, expected {expected_sat}")
+        splice_txid = tx.txid_hex
+        new_ch = self.ch.with_funding(splice_txid, new_funding_vout, new_funding_sat,
+                                      new_local_fkeys, new_remote_fkeys, keys=new_keys)
+        if new_funding_vout < 0 or new_funding_vout >= len(tx.vout):
+            raise ProtocolError("bad new_funding_vout")
+        nf_out = tx.vout[new_funding_vout]
+        if nf_out.nValue != new_funding_sat or bytes(nf_out.scriptPubKey) != bytes(new_ch.funding_info().scriptPubKey):
+            raise ProtocolError("splice funding output does not match rotated funding script/amount")
+
+        total_in = d["funding_sat"] + sum(o.nValue for o in wallet_spent)
+        total_out = sum(o.nValue for o in tx.vout)
+        if total_in - total_out != fee_sat:
+            raise ProtocolError(f"splice fee mismatch: {total_in - total_out} != {fee_sat}")
+        wleaf = self.node.pq_wallet.tree.leaves["pqc"] if wallet_spent else None
+        min_fee = self.ch.splice_expected_fee(tx, leaf_name=leaf, wallet_leaf=wleaf)
+        if delta_sat < 0:
+            if len(tx.vin) != 1 or len(tx.vout) != 2 or tx.vout[1].nValue != -delta_sat or fee_sat != min_fee:
+                raise ProtocolError(f"bad splice-out tx (fee {fee_sat}, expected {min_fee})")
+        else:
+            if len(tx.vin) < 2 or not (min_fee <= fee_sat <= min_fee + DUST_LIMIT):
+                raise ProtocolError(f"bad splice-in fee {fee_sat}, expected [{min_fee}, {min_fee + DUST_LIMIT}]")
+
+        # 3. Sign initiator's new commitment R+1 (spending F_new) and send splice_ack.
+        ln_new = d["local_n"] + 1
+        rn_new = d["remote_n"] + 1
+        new_ch.commitment("local", ln_new, new_snap, self.keys.revocation_hash(ln_new))
+        r_peer_nonces = {"funding": init["musig2_commit_nonce"], "htlcs": {}} if self.ch.is_musig2 else None
+        r_rev_hash = self.remote_rev_hash(rn_new)
+        rtx, rsig, _ = await asyncio.to_thread(
+            new_ch.sign_remote_commitment, rn_new, new_snap, r_rev_hash, r_peer_nonces,
+        )
+        ack_msg = {"type": "splice_ack", "commit_sig": rsig.hex()}
+        our_c_sn = our_c_pn = our_sp_sn = our_sp_pn = sp_aggnonce = None
+        if self.ch.is_musig2:
+            our_c_sn, our_c_pn = new_ch.musig2_gen_nonce("funding", "local")
+            our_sp_sn, our_sp_pn = self.ch.musig2_gen_nonce("funding")
+            peer_sp_pn = bytes.fromhex(init["musig2_splice_nonce"])
+            sp_aggnonce = musig2.nonce_agg([peer_sp_pn, our_sp_pn])
+            ack_msg["musig2_commit_nonce"] = our_c_pn.hex()
+            ack_msg["musig2_splice_nonce"] = our_sp_pn.hex()
+        await self.send(ack_msg)
+
+        # 4. Verify initiator's signature for our new commitment L+1 BEFORE signing splice vin[0].
+        sc = await self.recv("splice_commit")
+        l_pubnonces = {"funding": our_c_pn.hex(), "htlcs": {}} if self.ch.is_musig2 else None
+        ltx = new_ch.verify_local_commitment(ln_new, new_snap, bytes.fromhex(sc["commit_sig"]), {},
+                                             local_pubnonces=l_pubnonces)
+        lc_new = {
+            "n": ln_new, "snap": copy.deepcopy(new_snap), "sig": sc["commit_sig"],
+            "htlc_sigs": {}, "txid": ltx.txid_hex,
+        }
+        if self.ch.is_musig2:
+            lc_new["musig2_secnonces"] = {"funding": our_c_sn.hex(), "htlcs": {}}
+        d["pending_splice"] = {
+            "txid": splice_txid, "vout": new_funding_vout, "funding_sat": new_funding_sat,
+            "delta_sat": delta_sat, "fee_sat": fee_sat, "leaf": leaf,
+            "new_funding_gen": new_gen, "new_local_funding_keys": new_local_fkeys,
+            "new_remote_funding_keys": new_remote_fkeys, "snap": copy.deepcopy(new_snap),
+            "local_commit": lc_new,
+            "remote_commit": {"n": rn_new, "txid": rtx.txid_hex, "rev_hash": r_rev_hash.hex()},
+            "sent_locked": False, "got_locked": False,
+        }
+        d["state"] = "SPLICING"
+        self.save()
+
+        spent_all = [self.ch.funding_txout()] + wallet_spent
+        sp_sig = await asyncio.to_thread(
+            self.ch.funding_spend_sign, tx, spent_all, leaf,
+            musig2_secnonce=our_sp_sn, musig2_aggnonce=sp_aggnonce,
+        )
+        await self.send({"type": "splice_sig", "sig": sp_sig.hex()})
+
+    async def cmd_splice_confirmed(self, height):
+        d = self.d
+        ps = d.get("pending_splice")
+        if d["state"] != "SPLICING" or not ps or ps.get("sent_locked"):
+            return
+        ps["height"] = height
+        ps["sent_locked"] = True
+        self.save()
+        await self.send({
+            "type": "splice_locked", "splice_txid": ps["txid"],
+            "next_revocation_hash": self.keys.revocation_hash(ps["local_commit"]["n"] + 1).hex(),
+        })
+        self.maybe_finish_splice()
+        self.save()
+
+    async def on_splice_locked(self, msg):
+        d = self.d
+        ps = d.get("pending_splice")
+        if d["state"] != "SPLICING" or not ps or msg.get("splice_txid") != ps["txid"]:
+            raise ProtocolError(f"unexpected splice_locked for {msg.get('splice_txid')}")
+        ps["got_locked"] = True
+        ps["remote_next_rev_hash"] = msg["next_revocation_hash"]
+        self.maybe_finish_splice()
+        self.save()
+
+    def maybe_finish_splice(self):
+        d = self.d
+        ps = d.get("pending_splice")
+        if d["state"] != "SPLICING" or not ps or not (ps.get("sent_locked") and ps.get("got_locked")):
+            return
+        d["funding_gen"] = ps["new_funding_gen"]
+        d["local_keys"].update(ps["new_local_funding_keys"])
+        d["remote_keys"].update(ps["new_remote_funding_keys"])
+        d["funding_txid"] = ps["txid"]
+        d["funding_vout"] = ps["vout"]
+        d["funding_sat"] = ps["funding_sat"]
+        d["funding_height"] = ps["height"]
+        d["snap"] = copy.deepcopy(ps["snap"])
+        rc = ps["remote_commit"]
+        d["remote_rev_hashes"][str(rc["n"] + 1)] = ps["remote_next_rev_hash"]
+        d["remote_n"] = rc["n"]
+        d["remote_commit_txid"] = rc["txid"]
+        d.setdefault("remote_commits", {})[rc["txid"]] = {
+            "n": rc["n"], "snap": copy.deepcopy(ps["snap"]), "rev_hash": rc["rev_hash"],
+        }
+        lc = ps["local_commit"]
+        d["local_commit"] = lc
+        d.setdefault("local_history", {})[str(lc["n"])] = lc
+        d["local_n"] = lc["n"]
+        d.setdefault("splices", []).append({
+            "txid": ps["txid"], "vout": ps["vout"], "delta_sat": ps["delta_sat"],
+            "funding_sat": ps["funding_sat"], "fee_sat": ps["fee_sat"], "leaf": ps["leaf"],
+            "funding_gen": ps["new_funding_gen"], "height": ps["height"],
+        })
+        del d["pending_splice"]
+        d["state"] = "NORMAL"
+        self.keys = self.keys.at_funding_gen(d["funding_gen"])
+        self.ch = Channel(d, self.keys)
+        log.info("channel %s splice %s locked (gen=%d, capacity=%d sat)",
+                 d["channel_id"][:8], d["funding_txid"][:12], d["funding_gen"], d["funding_sat"])
+
     def broadcast_truc_package(self, commit_tx, outs, what):
         """Broadcast a 0-fee v3 TRUC commitment together with a v3 P2A CPFP child via submitpackage."""
         anchor_vout = next(i for i, o in enumerate(outs) if o["kind"] == "anchor")
@@ -659,6 +1012,8 @@ class ChannelRuntime:
         d = self.d
         tx = tx_from_hex(txhex)
         txid = tx.txid_hex
+        if d.get("pending_splice") and txid == d["pending_splice"]["txid"]:
+            return
         if d.get("spending_txid") == txid:
             return
         d["spending_txid"] = txid
@@ -838,6 +1193,9 @@ class ChannelRuntime:
             "local_msat": snap["bal"][self.me], "remote_msat": snap["bal"][self.them],
             "htlcs": snap["htlcs"], "local_n": d.get("local_n"), "remote_n": d.get("remote_n"),
             "funding": f"{d.get('funding_txid')}:{d.get('funding_vout')}",
+            "funding_gen": d.get("funding_gen", 0),
+            "splices": d.get("splices", []),
+            "pending_splice": d.get("pending_splice", {}).get("txid") if d.get("pending_splice") else None,
             "local_commit_txid": d.get("local_commit", {}).get("txid"),
             "closing_txid": d.get("closing_txid"), "spending_txid": d.get("spending_txid"),
             "close_kind": d.get("close_kind"), "penalty_txid": d.get("penalty_txid"),
@@ -975,7 +1333,7 @@ class Node:
             cltv = self.rpc.getblockcount() + delta
             hid = await rt.command("pay", int(amount_msat), ph, cltv)
             return {"htlc_id": hid, "cltv_expiry": cltv, "channel_id": rt.d["channel_id"]}
-        if method in ("close", "forceclose", "cheat"):
+        if method in ("close", "forceclose", "cheat", "splice"):
             cid = params[0]
             rt, = [rt for c, rt in self.channels.items() if c.startswith(cid)]
             return await rt.command(method, *params[1:])
@@ -1036,12 +1394,20 @@ class Node:
                                 log.error("funding output does not match the channel")
                                 continue
                             rt.command("funding_locked", height - conf + 1)
+                    if d["state"] == "SPLICING":
+                        ps = d.get("pending_splice")
+                        if ps and not ps.get("sent_locked"):
+                            sconf = rt.confirmations(ps["txid"])
+                            if sconf >= d["min_depth"]:
+                                rt.command("splice_confirmed", height - sconf + 1)
                     if not d.get("spending_txid") and rt.confirmations(d["funding_txid"]) >= 0:
-                        if self.rpc.gettxout(d["funding_txid"], d["funding_vout"], True) is None:
-                            start = d.get("funding_height") or max(0, height - 50)
-                            txhex, h = self.find_spender(d["funding_txid"], d["funding_vout"], start)
-                            if txhex:
-                                rt.command("funding_spent", txhex, h)
+                        ps = d.get("pending_splice")
+                        if not (d["state"] == "SPLICING" and ps and rt.confirmations(ps["txid"]) >= 0):
+                            if self.rpc.gettxout(d["funding_txid"], d["funding_vout"], True) is None:
+                                start = d.get("funding_height") or max(0, height - 50)
+                                txhex, h = self.find_spender(d["funding_txid"], d["funding_vout"], start)
+                                if txhex:
+                                    rt.command("funding_spent", txhex, h)
                     if not rt.tick_pending and any(not j["done"] for j in d.get("jobs", [])):
                         rt.tick_pending = True
                         rt.command("tick", height)

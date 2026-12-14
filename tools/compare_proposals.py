@@ -154,6 +154,14 @@ def measure_dual_leaf(key_pqc, sig_pqc, key_ecc=K_P521, sig_ecc=SIG_P521 + 1):
     commit_vb = measure_tx(1, [out_spk, out_spk], [p2mr_wit([bytes(sig_pqc), bytes(sig_pqc)], funding.leaves["pqc"])])
     coop_pqc_vb = commit_vb
     coop_ecc_vb = measure_tx(1, [out_spk, out_spk], [p2mr_wit([bytes(sig_ecc), bytes(sig_ecc)], funding.leaves["ecc"])])
+    splice_in_vb = measure_tx(2, [out_spk, out_spk], [
+        p2mr_wit([bytes(sig_pqc), bytes(sig_pqc)], funding.leaves["pqc"]),
+        p2mr_wit([bytes(sig_pqc)], to_remote.leaves["pqc"]),
+    ])
+    splice_in_ecc_vb = measure_tx(2, [out_spk, out_spk], [
+        p2mr_wit([bytes(sig_ecc), bytes(sig_ecc)], funding.leaves["ecc"]),
+        p2mr_wit([bytes(sig_ecc)], to_remote.leaves["ecc"]),
+    ])
     htlc_succ_vb = measure_tx(1, [out_spk], [p2mr_wit([bytes(sig_pqc), bytes(sig_pqc), H32], recv_htlc.leaves["success"])])
     to_local_vb = measure_tx(1, [out_spk], [p2mr_wit([bytes(sig_pqc)], to_local.leaves["delayed"])])
     to_remote_pqc_vb = measure_tx(1, [out_spk], [p2mr_wit([bytes(sig_pqc)], to_remote.leaves["pqc"])])
@@ -166,6 +174,10 @@ def measure_dual_leaf(key_pqc, sig_pqc, key_ecc=K_P521, sig_ecc=SIG_P521 + 1):
         "commit": commit_vb,
         "coop": coop_pqc_vb,
         "coop_ecc": coop_ecc_vb,
+        "splice_in": splice_in_vb,
+        "splice_out": coop_pqc_vb,
+        "splice_in_ecc": splice_in_ecc_vb,
+        "splice_out_ecc": coop_ecc_vb,
         "htlc_success": htlc_succ_vb,
         "to_local": to_local_vb,
         "to_remote": to_remote_pqc_vb,
@@ -227,6 +239,10 @@ def measure_hashcover_p2mr(sig_shrincs=SIG_SHRINCS_D8, hybrid=None, secp_fallbac
     ])
 
     commit_vb = measure_tx(1, [out_spk, out_spk], [p2mr_wit(s2_stack, funding.leaves["pqc"])])
+    splice_in_vb = measure_tx(2, [out_spk, out_spk], [
+        p2mr_wit(s2_stack, funding.leaves["pqc"]),
+        p2mr_wit(s1_stack, to_remote.leaves["pqc"]),
+    ])
     htlc_succ_vb = measure_tx(1, [out_spk], [p2mr_wit(s2_stack + [H32], recv_htlc.leaves["success"])])
     to_local_vb = measure_tx(1, [out_spk], [p2mr_wit(s1_stack, to_local.leaves["delayed"])])
     to_remote_vb = measure_tx(1, [out_spk], [p2mr_wit(s1_stack, to_remote.leaves["pqc"])])
@@ -237,6 +253,8 @@ def measure_hashcover_p2mr(sig_shrincs=SIG_SHRINCS_D8, hybrid=None, secp_fallbac
     res = {
         "commit": commit_vb,
         "coop": commit_vb,
+        "splice_in": splice_in_vb,
+        "splice_out": commit_vb,
         "htlc_success": htlc_succ_vb,
         "to_local": to_local_vb,
         "to_remote": to_remote_vb,
@@ -280,6 +298,10 @@ def measure_hashcover_taproot(sig_shrincs=SIG_SHRINCS_D8, hybrid=None):
     ])
 
     commit_vb = measure_tx(1, [out_spk, out_spk], [taproot_wit(s2_stack, funding, "pqc")])
+    splice_in_vb = measure_tx(2, [out_spk, out_spk], [
+        taproot_wit(s2_stack, funding, "pqc"),
+        taproot_wit(s1_stack, to_remote, "pqc"),
+    ])
     htlc_succ_vb = measure_tx(1, [out_spk], [taproot_wit(s2_stack + [H32], recv_htlc, "success")])
     to_local_vb = measure_tx(1, [out_spk], [taproot_wit(s1_stack, to_local, "delayed")])
     to_remote_vb = measure_tx(1, [out_spk], [taproot_wit(s1_stack, to_remote, "pqc")])
@@ -290,6 +312,8 @@ def measure_hashcover_taproot(sig_shrincs=SIG_SHRINCS_D8, hybrid=None):
     return {
         "commit": commit_vb,
         "coop": commit_vb,
+        "splice_in": splice_in_vb,
+        "splice_out": commit_vb,
         "htlc_success": htlc_succ_vb,
         "to_local": to_local_vb,
         "to_remote": to_remote_vb,
@@ -311,6 +335,10 @@ def measure_bolt3_p2wsh():
     ])
     commit_vb = measure_tx(1, [p2wsh_spk(), p2wpkh_spk()], [[b"", bytes(SIG_ECDSA), bytes(SIG_ECDSA), bytes(funding_script)]])
     coop_vb = measure_tx(1, [p2wpkh_spk(), p2wpkh_spk()], [[b"", bytes(SIG_ECDSA), bytes(SIG_ECDSA), bytes(funding_script)]])
+    splice_in_vb = measure_tx(2, [p2wsh_spk(), p2wpkh_spk()], [
+        [b"", bytes(SIG_ECDSA), bytes(SIG_ECDSA), bytes(funding_script)],
+        [bytes(SIG_ECDSA), K_SECP_COMP],
+    ])
     htlc_succ_vb = measure_tx(1, [p2wsh_spk()], [[b"", bytes(SIG_ECDSA), bytes(SIG_ECDSA), H32, bytes(htlc_script)]])
     to_local_vb = measure_tx(1, [p2wpkh_spk()], [[bytes(SIG_ECDSA), b"", bytes(to_local_script)]])
     to_remote_vb = measure_tx(1, [p2wpkh_spk()], [[bytes(SIG_ECDSA), K_SECP_COMP]])
@@ -321,6 +349,8 @@ def measure_bolt3_p2wsh():
     return {
         "commit": commit_vb,
         "coop": coop_vb,
+        "splice_in": splice_in_vb,
+        "splice_out": commit_vb,
         "htlc_success": htlc_succ_vb,
         "to_local": to_local_vb,
         "to_remote": to_remote_vb,
@@ -339,6 +369,7 @@ def measure_taproot_musig2():
         ("timeout", CScript([CLTV, OP_CHECKLOCKTIMEVERIFY, OP_DROP, K_SECP, OP_CHECKSIG])),
     ])
     commit_vb = measure_tx(1, [out_spk, out_spk], [[bytes(SIG_SECP)]])
+    splice_in_vb = measure_tx(2, [out_spk, out_spk], [[bytes(SIG_SECP)], [bytes(SIG_SECP)]])
     htlc_succ_vb = measure_tx(1, [out_spk], [taproot_wit([bytes(SIG_SECP), H32], recv_htlc, "success")])
     to_local_vb = measure_tx(1, [out_spk], [taproot_wit([bytes(SIG_SECP)], to_local, "delayed")])
     to_remote_vb = measure_tx(1, [out_spk], [[bytes(SIG_SECP)]])
@@ -346,6 +377,8 @@ def measure_taproot_musig2():
     return {
         "commit": commit_vb,
         "coop": commit_vb,
+        "splice_in": splice_in_vb,
+        "splice_out": commit_vb,
         "htlc_success": htlc_succ_vb,
         "to_local": to_local_vb,
         "to_remote": to_remote_vb,
@@ -380,14 +413,15 @@ def main():
     ]
 
     print("## Channel transaction vsizes (depth-8 balanced SHRINCS, 660 B stateful)\n")
-    print("| Proposal / Output | Curve / Scheme | Key/party | Sig/party | Commit | Coop close | HTLC-succ | to_local | to_remote | Penalty (2 in) | Max HTLCs (per dir) |")
-    print("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+    print("| Proposal / Output | Curve / Scheme | Key/party | Sig/party | Commit | Coop / Splice-out | Splice-in (2 in) | HTLC-succ | to_local | to_remote | Penalty (2 in) | Max HTLCs (per dir) |")
+    print("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
     for prop, scheme, ksz, ssz, msg_sig, m in rows:
         if "coop/fallback only" in scheme:
-            print(f"| {prop} | {scheme} | {ksz} B | {ssz} B | - | {m['coop_ecc']} vB | - | - | {m['to_remote_ecc']} vB | - | - |")
+            print(f"| {prop} | {scheme} | {ksz} B | {ssz} B | - | {m['coop_ecc']} vB | {m['splice_in_ecc']} vB | - | - | {m['to_remote_ecc']} vB | - | - |")
             continue
         htlc_tot, htlc_dir = max_htlcs_per_commit(msg_sig)
-        print(f"| {prop} | {scheme} | {ksz} B | {ssz} B | {m['commit']} vB | {m['coop']} vB | {m['htlc_success']} vB | {m['to_local']} vB | {m['to_remote']} vB | {m['penalty']} vB | {htlc_tot} ({htlc_dir}) |")
+        coop_col = f"{m['coop']} / {m['splice_out']} vB" if m['coop'] != m['splice_out'] else f"{m['coop']} vB"
+        print(f"| {prop} | {scheme} | {ksz} B | {ssz} B | {m['commit']} vB | {coop_col} | {m['splice_in']} vB | {m['htlc_success']} vB | {m['to_local']} vB | {m['to_remote']} vB | {m['penalty']} vB | {htlc_tot} ({htlc_dir}) |")
 
     print("\n## Optional secp256k1 fallback leaf in Hashcover P2MR (0xc0, 2-leaf funding/to_remote)\n")
     hc2 = measure_hashcover_p2mr(SIG_SHRINCS_D8, hybrid=None, secp_fallback_leaf=True)

@@ -198,7 +198,11 @@ class ChannelKeys:
 
     def __init__(self, node_seed, keydir, index):
         os.makedirs(keydir, exist_ok=True)
+        self.node_seed = node_seed
+        self.keydir = keydir
         self.index = index
+        self.funding_gen = 0
+        self._gen_cache = {0: self}
         self.shrincs = {}
         for role in SHRINCS_ROLES:
             seed = hashlib.sha384(node_seed + b"pqln/shrincs/" + role.encode() + index.to_bytes(4, "big")).digest()
@@ -216,6 +220,49 @@ class ChannelKeys:
             seed = hashlib.sha256(node_seed + b"pqln/secp256k1/" + role.encode() + index.to_bytes(4, "big")).digest()
             self.secp[role] = Secp256k1Key(seed)
         self.percommit_seed = hashlib.sha256(node_seed + b"pqln/percommit/" + index.to_bytes(4, "big")).digest()
+
+    def at_funding_gen(self, gen):
+        """Return a ChannelKeys view whose funding keys are derived for generation `gen`.
+
+        Generation 0 is the initial open keys; gen >= 1 rotates funding keys on each splice,
+        replenishing the stateful SHRINCS funding counter while sharing all other role keys."""
+        if gen in self._gen_cache:
+            return self._gen_cache[gen]
+        assert gen > 0, gen
+        base = self._gen_cache[0]
+        view = object.__new__(ChannelKeys)
+        view.node_seed = base.node_seed
+        view.keydir = base.keydir
+        view.index = base.index
+        view.funding_gen = gen
+        view._gen_cache = base._gen_cache
+        view.percommit_seed = base.percommit_seed
+        gbytes = gen.to_bytes(4, "big")
+        ibytes = base.index.to_bytes(4, "big")
+        view.shrincs = dict(base.shrincs)
+        view.shrincs["funding"] = ShrincsSigner(
+            os.path.join(base.keydir, f"{base.index}-funding-g{gen}.json"),
+            hashlib.sha384(base.node_seed + b"pqln/shrincs/funding/g" + gbytes + ibytes).digest(),
+        )
+        view.p521 = dict(base.p521)
+        view.p521["funding_ecc"] = P521Key(
+            hashlib.sha256(base.node_seed + b"pqln/p521/funding_ecc/g" + gbytes + ibytes).digest()
+        )
+        view.p521_pqc = dict(base.p521_pqc)
+        view.p521_pqc["funding"] = P521Key(
+            hashlib.sha256(base.node_seed + b"pqln/p521_pqc/funding/g" + gbytes + ibytes).digest()
+        )
+        view.secp = dict(base.secp)
+        view.secp["funding"] = Secp256k1Key(
+            hashlib.sha256(base.node_seed + b"pqln/secp256k1/funding/g" + gbytes + ibytes).digest()
+        )
+        base._gen_cache[gen] = view
+        return view
+
+    def funding_public(self, proposal="dual-leaf"):
+        """Only the funding-role public keys for this generation and proposal."""
+        pub = self.public(proposal)
+        return {k: v for k, v in pub.items() if k.startswith("funding")}
 
     def per_commitment_secret(self, n):
         import hmac
