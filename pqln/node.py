@@ -13,6 +13,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import secrets
 import traceback
 
@@ -36,6 +37,7 @@ log = logging.getLogger("pqln")
 MIN_FINAL_CLTV = 10
 CLTV_DELTA = 40
 SEQUENCE_RBF = 0xfffffffd
+CHANNEL_ID_RE = re.compile(r"[0-9a-f]{64}")
 
 
 class ProtocolError(Exception):
@@ -1249,6 +1251,9 @@ class Node:
 
     def dispatch(self, peer, msg):
         cid = msg.get("channel_id")
+        if not isinstance(cid, str) or not CHANNEL_ID_RE.fullmatch(cid):
+            log.warning("message %s with invalid channel_id %.80r", msg.get("type"), cid)
+            return
         rt = self.channels.get(cid)
         if rt is None:
             if msg["type"] != "open_channel":
